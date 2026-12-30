@@ -7,7 +7,7 @@ use crate::{
     around_diff::{AroundEntry, AroundSlice, LogDiffReport},
     rank::FlightDigest,
     simd::{Severity, format_ts_ms_utc},
-    sys::{json_quote, sanitize_tty_str},
+    sys::{JsonOut, sanitize_tty_str},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,25 +18,22 @@ pub enum OutputMode {
 }
 
 fn human_bytes(b: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let bf = b as f64;
-    if bf >= GIB {
-        format!("{:.2} GiB", bf / GIB)
-    } else if bf >= MIB {
-        format!("{:.1} MiB", bf / MIB)
-    } else if bf >= KIB {
-        format!("{:.1} KiB", bf / KIB)
+    if bf >= 1073741824.0 {
+        format!("{:.2} GiB", bf / 1073741824.0)
+    } else if bf >= 1048576.0 {
+        format!("{:.1} MiB", bf / 1048576.0)
+    } else if bf >= 1024.0 {
+        format!("{:.1} KiB", bf / 1024.0)
     } else {
         format!("{b} B")
     }
 }
 
 fn clamp_chars(s: &str, max_chars: usize) -> String {
-    let single_line: String =
+    let one: String =
         s.chars().map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c }).collect();
-    let clean = sanitize_tty_str(&single_line, true);
+    let clean = sanitize_tty_str(&one, true);
     if clean.chars().count() <= max_chars {
         return clean;
     }
@@ -45,15 +42,11 @@ fn clamp_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-pub fn render_digest(
-    digest: &FlightDigest,
-    mode: OutputMode,
-    out: &mut dyn Write,
-) -> io::Result<()> {
+pub fn render_digest(d: &FlightDigest, mode: OutputMode, out: &mut dyn Write) -> io::Result<()> {
     match mode {
-        OutputMode::Json => render_digest_json(digest, out),
-        OutputMode::Llm => render_digest_text(digest, false, true, out),
-        OutputMode::Human { color } => render_digest_text(digest, color, false, out),
+        OutputMode::Json => render_digest_json(d, out),
+        OutputMode::Llm => render_digest_text(d, false, true, out),
+        OutputMode::Human { color } => render_digest_text(d, color, false, out),
     }
 }
 
@@ -64,7 +57,6 @@ fn ascii_sparkline(s: &str) -> String {
             '▁' | '▂' => '_',
             '▃' | '▄' => '-',
             '▅' | '▆' => '=',
-            '▇' | '█' => '#',
             other if other.is_ascii() => other,
             _ => '#',
         })
@@ -91,122 +83,80 @@ fn render_digest_text(
     llm_compact: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let bold = if color { "\x1b[1m" } else { "" };
-    let dim = if color { "\x1b[2m" } else { "" };
-    let reset = if color { "\x1b[0m" } else { "" };
-
+    let (bold, dim, reset) = if color { ("\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "") };
     let cache_note = match (d.cache_status, d.scanned_tail_bytes) {
         ("hit", _) => " [cache:hit 0B tail]".to_string(),
         ("append_delta", Some(tb)) => format!(" [cache:+{} tail]", human_bytes(tb)),
         _ => String::new(),
     };
 
+    let (src_s, sz_s) = (sanitize_tty_str(&d.source_label, true), human_bytes(d.bytes_scanned));
+    let (pl, evs, tpls) = (d.total_physical_lines, d.total_events, d.unique_templates);
     writeln!(
         out,
-        "{bold}zlog{reset} {}  ({} | {} lines -> {} events -> {} templates){dim}{cache_note}{reset}",
-        sanitize_tty_str(&d.source_label, true),
-        human_bytes(d.bytes_scanned),
-        d.total_physical_lines,
-        d.total_events,
-        d.unique_templates,
+        "{bold}zlog{reset} {src_s}  ({sz_s} | {pl} lines -> {evs} events -> {tpls} templates){dim}{cache_note}{reset}"
     )?;
 
     if let (Some(min_t), Some(max_t)) = (d.min_ts_ms, d.max_ts_ms) {
         let span_s = ((max_t - min_t).max(0)) as f64 / 1000.0;
-        let vol_s = if llm_compact {
-            ascii_sparkline(&d.volume_sparkline)
-        } else {
-            d.volume_sparkline.clone()
-        };
-        let err_s = if llm_compact {
-            ascii_sparkline(&d.error_sparkline)
-        } else {
-            d.error_sparkline.clone()
-        };
-        writeln!(
-            out,
-            "span: {} .. {} ({:.1}s)  vol:[{}]  err:[{}]",
-            format_ts_ms_utc(min_t),
-            format_ts_ms_utc(max_t),
-            span_s,
-            vol_s,
-            err_s,
-        )?;
+        let fmt_sp = |s: &str| if llm_compact { ascii_sparkline(s) } else { s.to_string() };
+        let (vol_s, err_s) = (fmt_sp(&d.volume_sparkline), fmt_sp(&d.error_sparkline));
+        let (t0, t1) = (format_ts_ms_utc(min_t), format_ts_ms_utc(max_t));
+        writeln!(out, "span: {t0} .. {t1} ({span_s:.1}s)  vol:[{vol_s}]  err:[{err_s}]")?;
     }
 
+    let lc = &d.level_counts;
     writeln!(
         out,
         "levels: FATAL={} ERROR={} WARN={} INFO={} DEBUG={} OTHER={}  (~{} distinct msgs)",
-        d.level_counts[Severity::Fatal as usize],
-        d.level_counts[Severity::Error as usize],
-        d.level_counts[Severity::Warn as usize],
-        d.level_counts[Severity::Info as usize],
-        d.level_counts[Severity::Debug as usize],
-        d.level_counts[Severity::Unknown as usize],
-        d.approx_unique_messages,
+        lc[5], lc[4], lc[3], lc[2], lc[1], lc[0], d.approx_unique_messages,
     )?;
 
     if d.nul_bytes > 0 || d.invalid_utf8 > 0 || d.truncated_stream {
-        writeln!(
-            out,
-            "hazards: nul_bytes={} invalid_utf8={} truncated_stream={}",
-            d.nul_bytes, d.invalid_utf8, d.truncated_stream
-        )?;
+        let (nb, iu, tr) = (d.nul_bytes, d.invalid_utf8, d.truncated_stream);
+        writeln!(out, "hazards: nul_bytes={nb} invalid_utf8={iu} truncated_stream={tr}")?;
     }
 
     if let Some(ref ff) = d.first_failure {
         let ts_s = ff.ts_ms.map(|t| format!(" @ {}", format_ts_ms_utc(t))).unwrap_or_default();
-        writeln!(
-            out,
-            "{bold}first_failure:{reset} L{}{ts_s} [{}] (after {} healthy events): {}",
+        let (lno, sev, pre, sum) = (
             ff.line_no,
             ff.severity.as_str(),
             ff.preceding_healthy_events,
             clamp_chars(&ff.summary, 140),
+        );
+        writeln!(
+            out,
+            "{bold}first_failure:{reset} L{lno}{ts_s} [{sev}] (after {pre} healthy events): {sum}"
         )?;
-        if let Some(ref ft) = ff.full_text {
-            for (idx, frame) in ft.lines().skip(1).take(4).enumerate() {
-                writeln!(out, "  {dim}|{idx}:{reset} {}", clamp_chars(frame, 130))?;
-            }
+        for (idx, frame) in
+            ff.full_text.iter().flat_map(|ft| ft.lines().skip(1).take(4)).enumerate()
+        {
+            writeln!(out, "  {dim}|{idx}:{reset} {}", clamp_chars(frame, 130))?;
         }
     }
 
     let cliff_sep = if llm_compact { "--" } else { "—" };
     for cliff in d.cliffs.iter().take(3) {
-        writeln!(
-            out,
-            "cliff[{}]: {} {cliff_sep} {}",
-            cliff.kind,
-            format_ts_ms_utc(cliff.at_ts_ms),
-            cliff.detail
-        )?;
+        let (k, ts, det) = (cliff.kind, format_ts_ms_utc(cliff.at_ts_ms), &cliff.detail);
+        writeln!(out, "cliff[{k}]: {ts} {cliff_sep} {det}")?;
     }
 
     if !d.ranked.is_empty() {
         writeln!(out, "{bold}templates (ranked by root-cause signal):{reset}")?;
         for rt in &d.ranked {
-            let cl = &rt.cluster;
-            let spark = cl.sparkline();
+            let (cl, spark) = (&rt.cluster, rt.cluster.sparkline());
             let spark_col = if !llm_compact && !spark.is_empty() {
                 format!(" [{spark}]")
             } else {
                 String::new()
             };
-            let tpl = clamp_chars(&cl.template_string(), 92);
-            let sample = clamp_chars(&cl.sample_body, 68);
-            writeln!(
-                out,
-                "  {:>3} {:>7}x {} {:<12} L{:<6} {}{}",
-                rt.display_id,
-                cl.count,
-                sev_badge(cl.severity, color),
-                rt.role,
-                cl.first_line,
-                tpl,
-                spark_col,
-            )?;
-            if cl.template_string() != cl.sample_body {
-                writeln!(out, "      {dim}e.g. {sample}{reset}")?;
+            let (tpl_raw, badge) = (cl.template_string(), sev_badge(cl.severity, color));
+            let (id, cnt, role, l1, tpl) =
+                (&rt.display_id, cl.count, rt.role, cl.first_line, clamp_chars(&tpl_raw, 92));
+            writeln!(out, "  {id:>3} {cnt:>7}x {badge} {role:<12} L{l1:<6} {tpl}{spark_col}")?;
+            if tpl_raw != cl.sample_body {
+                writeln!(out, "      {dim}e.g. {}{reset}", clamp_chars(&cl.sample_body, 68))?;
             }
             if rt.role == "stacktrace"
                 && d.first_failure.as_ref().is_none_or(|ff| ff.line_no != cl.first_line)
@@ -230,185 +180,164 @@ fn render_digest_text(
 }
 
 fn render_digest_json(d: &FlightDigest, out: &mut dyn Write) -> io::Result<()> {
-    let mut s = String::with_capacity(4096);
-    s.push_str("{\"schema_version\":1,\"tool\":\"zlog\",\"source\":");
-    s.push_str(&json_quote(&d.source_label));
-    s.push_str(&format!(
-        ",\"bytes_scanned\":{},\"total_lines\":{},\"total_events\":{},\"unique_templates\":{},\"approx_unique_messages\":{},\"cache_status\":{}",
-        d.bytes_scanned,
-        d.total_physical_lines,
-        d.total_events,
-        d.unique_templates,
-        d.approx_unique_messages,
-        json_quote(d.cache_status),
-    ));
-    match d.scanned_tail_bytes {
-        Some(tb) => s.push_str(&format!(",\"scanned_tail_bytes\":{tb}")),
-        None => s.push_str(",\"scanned_tail_bytes\":null"),
-    }
-    match (d.min_ts_ms, d.max_ts_ms) {
-        (Some(a), Some(b)) => s.push_str(&format!(
-            ",\"time_span\":{{\"start\":{},\"end\":{},\"start_ms\":{a},\"end_ms\":{b}}}",
-            json_quote(&format_ts_ms_utc(a)),
-            json_quote(&format_ts_ms_utc(b))
-        )),
-        _ => s.push_str(",\"time_span\":null"),
-    }
-    s.push_str(&format!(
-        ",\"levels\":{{\"fatal\":{},\"error\":{},\"warn\":{},\"info\":{},\"debug\":{},\"unknown\":{}}}",
-        d.level_counts[Severity::Fatal as usize],
-        d.level_counts[Severity::Error as usize],
-        d.level_counts[Severity::Warn as usize],
-        d.level_counts[Severity::Info as usize],
-        d.level_counts[Severity::Debug as usize],
-        d.level_counts[Severity::Unknown as usize],
-    ));
-    s.push_str(&format!(
-        ",\"hazards\":{{\"nul_bytes\":{},\"invalid_utf8\":{},\"truncated_stream\":{}}}",
-        d.nul_bytes, d.invalid_utf8, d.truncated_stream
-    ));
-    s.push_str(",\"first_failure\":");
-    match &d.first_failure {
-        None => s.push_str("null"),
-        Some(ff) => {
-            s.push_str(&format!(
-                "{{\"line\":{},\"severity\":{},\"preceding_healthy_events\":{},\"summary\":{}",
-                ff.line_no,
-                json_quote(ff.severity.as_str()),
-                ff.preceding_healthy_events,
-                json_quote(&ff.summary),
-            ));
-            match ff.ts_ms {
-                Some(t) => {
-                    s.push_str(&format!(",\"timestamp\":{}", json_quote(&format_ts_ms_utc(t))))
-                }
-                None => s.push_str(",\"timestamp\":null"),
+    let [u_c, d_c, i_c, w_c, e_c, f_c] = d.level_counts;
+    let mut j = JsonOut(String::with_capacity(4096));
+    j.obj(|o| {
+        o.num("schema_version", 1)
+            .str("tool", "zlog")
+            .str("source", &d.source_label)
+            .num("bytes_scanned", d.bytes_scanned)
+            .num("total_lines", d.total_physical_lines)
+            .num("total_events", d.total_events)
+            .num("unique_templates", d.unique_templates)
+            .num("approx_unique_messages", d.approx_unique_messages)
+            .str("cache_status", d.cache_status)
+            .opt_num("scanned_tail_bytes", d.scanned_tail_bytes);
+        if let (Some(a), Some(b)) = (d.min_ts_ms, d.max_ts_ms) {
+            o.field_obj("time_span", |ts| {
+                ts.str("start", &format_ts_ms_utc(a))
+                    .str("end", &format_ts_ms_utc(b))
+                    .num("start_ms", a)
+                    .num("end_ms", b);
+            });
+        } else {
+            o.null("time_span");
+        }
+        o.field_obj("levels", |lv| {
+            lv.num("fatal", f_c)
+                .num("error", e_c)
+                .num("warn", w_c)
+                .num("info", i_c)
+                .num("debug", d_c)
+                .num("unknown", u_c);
+        })
+        .field_obj("hazards", |hz| {
+            hz.num("nul_bytes", d.nul_bytes)
+                .num("invalid_utf8", d.invalid_utf8)
+                .bool("truncated_stream", d.truncated_stream);
+        });
+        if let Some(ff) = &d.first_failure {
+            let ts = ff.ts_ms.map(format_ts_ms_utc);
+            o.field_obj("first_failure", |f| {
+                f.num("line", ff.line_no)
+                    .str("severity", ff.severity.as_str())
+                    .num("preceding_healthy_events", ff.preceding_healthy_events)
+                    .str("summary", &ff.summary)
+                    .opt_str("timestamp", ts.as_deref())
+                    .opt_str("stacktrace", ff.full_text.as_deref());
+            });
+        } else {
+            o.null("first_failure");
+        }
+        o.field_arr("cliffs", |arr| {
+            for c in &d.cliffs {
+                arr.obj(|co| {
+                    co.str("kind", c.kind)
+                        .str("timestamp", &format_ts_ms_utc(c.at_ts_ms))
+                        .str("detail", &c.detail);
+                });
             }
-            match &ff.full_text {
-                Some(ft) => s.push_str(&format!(",\"stacktrace\":{}", json_quote(ft))),
-                None => s.push_str(",\"stacktrace\":null"),
+        })
+        .field_arr("templates", |arr| {
+            for rt in &d.ranked {
+                let cl = &rt.cluster;
+                arr.obj(|to| {
+                    to.str("id", &rt.display_id)
+                        .str("hash", &format!("{:016x}", rt.sig_hash))
+                        .str("role", rt.role)
+                        .num("score", rt.score)
+                        .str("severity", cl.severity.as_str())
+                        .num("count", cl.count)
+                        .num("first_line", cl.first_line)
+                        .num("last_line", cl.last_line)
+                        .bool("is_multiline", cl.is_multiline)
+                        .str("template", &cl.template_string())
+                        .str("sample", &cl.sample_body)
+                        .str("zrg_literal", &cl.best_static_literal());
+                });
             }
-            s.push('}');
-        }
-    }
-    s.push_str(",\"cliffs\":[");
-    for (i, c) in d.cliffs.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&format!(
-            "{{\"kind\":{},\"timestamp\":{},\"detail\":{}}}",
-            json_quote(c.kind),
-            json_quote(&format_ts_ms_utc(c.at_ts_ms)),
-            json_quote(&c.detail)
-        ));
-    }
-    s.push_str("],\"templates\":[");
-    for (i, rt) in d.ranked.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let cl = &rt.cluster;
-        s.push_str(&format!(
-            "{{\"id\":{},\"hash\":{},\"role\":{},\"score\":{},\"severity\":{},\"count\":{},\"first_line\":{},\"last_line\":{},\"is_multiline\":{},\"template\":{},\"sample\":{},\"zrg_literal\":{}}}",
-            json_quote(&rt.display_id),
-            json_quote(&format!("{:016x}", rt.sig_hash)),
-            json_quote(rt.role),
-            rt.score,
-            json_quote(cl.severity.as_str()),
-            cl.count,
-            cl.first_line,
-            cl.last_line,
-            cl.is_multiline,
-            json_quote(&cl.template_string()),
-            json_quote(&cl.sample_body),
-            json_quote(&cl.best_static_literal()),
-        ));
-    }
-    s.push_str(&format!(
-        "],\"omitted_templates\":{},\"omitted_events\":{}}}\n",
-        d.omitted_templates, d.omitted_events
-    ));
-    out.write_all(s.as_bytes())
+        })
+        .num("omitted_templates", d.omitted_templates)
+        .num("omitted_events", d.omitted_events);
+    });
+    j.finish_line(out)
 }
 
 pub fn render_around(slice: &AroundSlice, mode: OutputMode, out: &mut dyn Write) -> io::Result<()> {
     if mode == OutputMode::Json {
-        let mut s = String::from("{\"schema_version\":1,\"mode\":\"around\",\"anchor\":");
-        s.push_str(&json_quote(&slice.anchor_desc));
-        s.push_str(&format!(",\"target_line\":{},\"entries\":[", slice.target_line));
-        for (i, ent) in slice.entries.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            match ent {
-                AroundEntry::Collapsed { omitted_events, sample_summary } => {
-                    s.push_str(&format!(
-                        "{{\"type\":\"collapsed\",\"omitted_events\":{},\"sample\":{}}}",
-                        omitted_events,
-                        json_quote(sample_summary)
-                    ));
-                }
-                AroundEntry::Event { line_no, ts_ms, severity, body, full_text, is_focus } => {
-                    s.push_str(&format!(
-                        "{{\"type\":\"event\",\"line\":{},\"focus\":{},\"severity\":{},\"body\":{}",
-                        line_no,
-                        is_focus,
-                        json_quote(severity.as_str()),
-                        json_quote(body)
-                    ));
-                    if let Some(t) = ts_ms {
-                        s.push_str(&format!(
-                            ",\"timestamp\":{}",
-                            json_quote(&format_ts_ms_utc(*t))
-                        ));
+        let mut j = JsonOut::new();
+        j.obj(|o| {
+            o.num("schema_version", 1)
+                .str("mode", "around")
+                .str("anchor", &slice.anchor_desc)
+                .num("target_line", slice.target_line)
+                .field_arr("entries", |arr| {
+                    for ent in &slice.entries {
+                        match ent {
+                            AroundEntry::Collapsed { omitted_events, sample_summary } => {
+                                arr.obj(|eo| {
+                                    eo.str("type", "collapsed")
+                                        .num("omitted_events", omitted_events)
+                                        .str("sample", sample_summary);
+                                });
+                            }
+                            AroundEntry::Event {
+                                line_no,
+                                ts_ms,
+                                severity,
+                                body,
+                                full_text,
+                                is_focus,
+                            } => {
+                                let ts = ts_ms.map(format_ts_ms_utc);
+                                arr.obj(|eo| {
+                                    eo.str("type", "event")
+                                        .num("line", line_no)
+                                        .bool("focus", *is_focus)
+                                        .str("severity", severity.as_str())
+                                        .str("body", body);
+                                    if let Some(t) = &ts {
+                                        eo.str("timestamp", t);
+                                    }
+                                    if let Some(ft) = full_text {
+                                        eo.str("full_text", ft);
+                                    }
+                                });
+                            }
+                        }
                     }
-                    if let Some(ft) = full_text {
-                        s.push_str(&format!(",\"full_text\":{}", json_quote(ft)));
-                    }
-                    s.push('}');
-                }
-            }
-        }
-        s.push_str("]}\n");
-        return out.write_all(s.as_bytes());
+                });
+        });
+        return j.finish_line(out);
     }
-
+    let anch = sanitize_tty_str(&slice.anchor_desc, true);
     if slice.entries.is_empty() {
-        writeln!(
-            out,
-            "zlog around: no matching event found for `{}`",
-            sanitize_tty_str(&slice.anchor_desc, true)
-        )?;
-        return Ok(());
+        return writeln!(out, "zlog around: no matching event found for `{anch}`");
     }
-
-    writeln!(out, "zlog around {}:", sanitize_tty_str(&slice.anchor_desc, true))?;
+    writeln!(out, "zlog around {anch}:")?;
     for ent in &slice.entries {
         match ent {
             AroundEntry::Collapsed { omitted_events, sample_summary } => {
+                let s = clamp_chars(sample_summary, 72);
                 writeln!(
                     out,
-                    "    [... {omitted_events} background events omitted (e.g. {}) ...]",
-                    clamp_chars(sample_summary, 72)
+                    "    [... {omitted_events} background events omitted (e.g. {s}) ...]"
                 )?;
             }
             AroundEntry::Event { line_no, ts_ms, severity, body, full_text, is_focus } => {
-                let marker = if *is_focus { ">>>" } else { "   " };
+                let (m, sev, b) = (
+                    if *is_focus { ">>>" } else { "   " },
+                    severity.as_str(),
+                    clamp_chars(body, 140),
+                );
                 let ts_s =
                     ts_ms.map(|t| format!(" {}", &format_ts_ms_utc(t)[11..])).unwrap_or_default();
-                writeln!(
-                    out,
-                    "{marker} L{:<6}{ts_s} [{}] {}",
-                    line_no,
-                    severity.as_str(),
-                    clamp_chars(body, 140)
-                )?;
-                if let Some(ft) = full_text {
-                    let cap = if *is_focus { 14 } else { 4 };
-                    for frame in ft.lines().skip(1).take(cap) {
-                        writeln!(out, "       | {}", clamp_chars(frame, 130))?;
-                    }
+                writeln!(out, "{m} L{line_no:<6}{ts_s} [{sev}] {b}")?;
+                for frame in full_text
+                    .iter()
+                    .flat_map(|ft| ft.lines().skip(1).take(if *is_focus { 14 } else { 4 }))
+                {
+                    writeln!(out, "       | {}", clamp_chars(frame, 130))?;
                 }
             }
         }
@@ -418,80 +347,70 @@ pub fn render_around(slice: &AroundSlice, mode: OutputMode, out: &mut dyn Write)
 
 pub fn render_diff(rep: &LogDiffReport, mode: OutputMode, out: &mut dyn Write) -> io::Result<()> {
     if mode == OutputMode::Json {
-        let mut s = String::from("{\"schema_version\":1,\"mode\":\"diff\",\"good\":");
-        s.push_str(&json_quote(&rep.good_label));
-        s.push_str(",\"bad\":");
-        s.push_str(&json_quote(&rep.bad_label));
-        s.push_str(&format!(
-            ",\"good_events\":{},\"bad_events\":{},\"shared_templates\":{},\"deltas\":[",
-            rep.good_events, rep.bad_events, rep.shared_templates
-        ));
-        for (i, it) in rep.items.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
-            }
-            s.push_str(&format!(
-                "{{\"kind\":{},\"severity\":{},\"good_count\":{},\"bad_count\":{},\"bad_first_line\":{},\"template\":{},\"sample\":{}}}",
-                json_quote(it.kind),
-                json_quote(it.severity.as_str()),
-                it.good_count,
-                it.bad_count,
-                it.bad_first_line,
-                json_quote(&it.template),
-                json_quote(&it.sample),
-            ));
-        }
-        s.push_str("]}\n");
-        return out.write_all(s.as_bytes());
+        let mut j = JsonOut::new();
+        j.obj(|o| {
+            o.num("schema_version", 1)
+                .str("mode", "diff")
+                .str("good", &rep.good_label)
+                .str("bad", &rep.bad_label)
+                .num("good_events", rep.good_events)
+                .num("bad_events", rep.bad_events)
+                .num("shared_templates", rep.shared_templates)
+                .field_arr("deltas", |arr| {
+                    for it in &rep.items {
+                        arr.obj(|io| {
+                            io.str("kind", it.kind)
+                                .str("severity", it.severity.as_str())
+                                .num("good_count", it.good_count)
+                                .num("bad_count", it.bad_count)
+                                .num("bad_first_line", it.bad_first_line)
+                                .str("template", &it.template)
+                                .str("sample", &it.sample);
+                        });
+                    }
+                });
+        });
+        return j.finish_line(out);
     }
 
+    let (good_s, bad_s) =
+        (sanitize_tty_str(&rep.good_label, true), sanitize_tty_str(&rep.bad_label, true));
+    let (ge, be, sh) = (rep.good_events, rep.bad_events, rep.shared_templates);
     writeln!(
         out,
-        "zlog diff: {} ({} events) -> {} ({} events)  [{} unchanged templates hidden]",
-        sanitize_tty_str(&rep.good_label, true),
-        rep.good_events,
-        sanitize_tty_str(&rep.bad_label, true),
-        rep.bad_events,
-        rep.shared_templates,
+        "zlog diff: {good_s} ({ge} events) -> {bad_s} ({be} events)  [{sh} unchanged templates hidden]"
     )?;
     if rep.items.is_empty() {
-        writeln!(out, "  no new templates, failure spikes, or vanished milestones detected.")?;
-        return Ok(());
+        return writeln!(
+            out,
+            "  no new templates, failure spikes, or vanished milestones detected."
+        );
     }
     for it in &rep.items {
+        let (sev, tpl) = (it.severity.as_str(), clamp_chars(&it.template, 100));
         match it.kind {
             "new_failure" | "new_template" => {
                 writeln!(
                     out,
-                    "  + NEW [{}] {:<12} {:>6}x (L{})  {}",
-                    it.severity.as_str(),
-                    it.kind,
-                    it.bad_count,
-                    it.bad_first_line,
-                    clamp_chars(&it.template, 100),
+                    "  + NEW [{sev}] {:<12} {:>6}x (L{})  {tpl}",
+                    it.kind, it.bad_count, it.bad_first_line
                 )?;
                 writeln!(out, "      e.g. {}", clamp_chars(&it.sample, 110))?;
             }
             "volume_spike" => {
+                let (rx_i, rx_f, sp_tpl) =
+                    (it.ratio_x10 / 10, it.ratio_x10 % 10, clamp_chars(&it.template, 92));
                 writeln!(
                     out,
-                    "  ^ SPIKE ({}.{}x) [{}] {} -> {} (L{})  {}",
-                    it.ratio_x10 / 10,
-                    it.ratio_x10 % 10,
-                    it.severity.as_str(),
-                    it.good_count,
-                    it.bad_count,
-                    it.bad_first_line,
-                    clamp_chars(&it.template, 92),
+                    "  ^ SPIKE ({rx_i}.{rx_f}x) [{sev}] {} -> {} (L{})  {sp_tpl}",
+                    it.good_count, it.bad_count, it.bad_first_line
                 )?;
             }
             "missing_milestone" => {
                 writeln!(
                     out,
-                    "  - MISSING [{}] ({}x in good -> 0x in bad)  {}",
-                    it.severity.as_str(),
-                    it.good_count,
-                    clamp_chars(&it.template, 100),
+                    "  - MISSING [{sev}] ({}x in good -> 0x in bad)  {tpl}",
+                    it.good_count
                 )?;
             }
             _ => {}

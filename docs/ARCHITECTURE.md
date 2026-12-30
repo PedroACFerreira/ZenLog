@@ -83,7 +83,7 @@ A checkpoint is written only when the file is at least 64 KiB, no filter is acti
 
 ### File format
 
-A `ZLOGIDX1` file (format version 3) has an 80-byte header, then the saved templates. Files are capped at 4 MiB each. The folder is capped at 512 MiB, or `ZLOG_CACHE_MAX_MB`.
+A `ZLOGIDX1` file (format version 5) has a fixed header, then the saved templates. Files are capped at 4 MiB each. The folder is capped at 512 MiB, or `ZLOG_CACHE_MAX_MB`.
 
 ### Integrity
 
@@ -115,13 +115,16 @@ On Unix, folders are `0700` and files are `0600`, and they are opened without fo
 | `ZLOG_THREADS` | Worker limit, up to 16 |
 | `ZLOG_SWARM=1` | One worker per process |
 | `ZLOG_TELEMETRY=1` | Keep local usage counts, shown by `--stats` |
-| `ZLOG_OFFLINE=1` | Disable `--update` |
+| `ZLOG_NO_AUTO_UPDATE=1` | Disable the 24-hour background auto-update check |
+| `ZLOG_AUTO_UPDATE` | Override the `autoupdate` config (`on` or `off`) |
+| `ZLOG_CONFIG_DIR` | Folder for persistent `autoupdate` config |
+| `ZLOG_OFFLINE=1` | Disable `--update` and background auto-update |
 | `ZLOG_AGENT_HOME` | Home folder used for agent skill files |
 | `ZLOG_ALLOW_UMBRELLA=1` | Allow scanning a folder that holds many projects |
 | `NO_COLOR` | Disable colour |
 
 ## Platforms
 
-Each release has six archives: Linux x86_64 (static musl and glibc), Linux ARM64 (static musl), macOS on Apple silicon and Intel, and Windows x86_64. The static builds need no shared libraries.
+Each release publishes eight archives: Linux `x86_64` (static musl and glibc), Linux `ARM64` (static musl and glibc), macOS on Apple silicon and Intel (`macOS 11+`), and Windows 10 / Windows Server 2016 or newer on `x86_64` and `ARM64`. The static Linux musl builds need no shared libraries and are preferred first by `install.sh` and `zlog --update`.
 
-The code also compiles for `wasm32-wasip1`, which has to be built from source.
+The code also compiles on stable Rust (`1.89+`) for `wasm32-wasip1`, FreeBSD, NetBSD, illumos, and Android from source.

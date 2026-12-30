@@ -8,7 +8,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::sys::{cache_root_dir, create_private_dir_all, open_private_ro};
+use crate::sys::{
+    JsonOut, cache_root_dir, create_private_dir_all, is_symlink_or_junction, open_private_ro,
+    verify_private_file,
+};
 
 const MAX_TELEMETRY_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -32,32 +35,24 @@ pub fn record_run(
     if !telemetry_enabled() {
         return;
     }
-    let Some(root) = cache_root_dir() else { return };
-    if create_private_dir_all(&root).is_err() {
-        return;
-    }
+    let Some(root) = cache_root_dir().filter(|r| create_private_dir_all(r).is_ok()) else { return };
     let path = root.join("telemetry.jsonl");
-    #[cfg(unix)]
     if let Ok(meta) = fs::symlink_metadata(&path) {
-        use std::os::unix::fs::MetadataExt;
-        if meta.file_type().is_symlink() || meta.nlink() != 1 || meta.uid() != crate::sys::euid() {
+        if is_symlink_or_junction(&meta) {
             return;
         }
-        if meta.len() > MAX_TELEMETRY_BYTES {
-            let bak = root.join("telemetry.jsonl.1");
-            if fs::symlink_metadata(&bak).is_ok_and(|bm| bm.file_type().is_symlink()) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 || meta.uid() != crate::sys::euid() {
                 return;
             }
-            let _ = fs::rename(&path, bak);
-        }
-    }
-    #[cfg(not(unix))]
-    if let Ok(meta) = fs::symlink_metadata(&path) {
-        if meta.file_type().is_symlink() {
-            return;
         }
         if meta.len() > MAX_TELEMETRY_BYTES {
             let bak = root.join("telemetry.jsonl.1");
+            if fs::symlink_metadata(&bak).is_ok_and(|bm| is_symlink_or_junction(&bm)) {
+                return;
+            }
             let _ = fs::rename(&path, bak);
         }
     }
@@ -65,103 +60,70 @@ pub fn record_run(
     let line = format!(
         "{{\"ts\":{ts},\"mode\":\"{mode}\",\"bytes\":{bytes_in},\"events\":{events},\"templates\":{templates},\"us\":{elapsed_us},\"cache\":\"{cache}\"}}\n"
     );
-
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        if let Ok(mut f) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            && let Ok(m) = f.metadata()
-            && m.is_file()
-            && m.nlink() == 1
-            && m.uid() == crate::sys::euid()
-        {
-            if (m.permissions().mode() & 0o077) != 0 {
-                let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-            }
-            let _ = f.write_all(line.as_bytes());
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    #[cfg(not(unix))]
+    if let Ok(mut f) = opts.open(&path)
+        && verify_private_file(&f).is_some()
     {
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = f.write_all(line.as_bytes());
-        }
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
 pub fn render_stats(json: bool, out: &mut dyn Write) -> io::Result<()> {
     let enabled = telemetry_enabled();
     let Some(path) = telemetry_path() else {
-        if json {
+        return if json {
             writeln!(
                 out,
                 "{{\"telemetry_enabled\":{enabled},\"error\":\"cache_unavailable\",\"runs\":0}}"
-            )?;
+            )
         } else {
-            writeln!(out, "zlog stats: cache directory unavailable")?;
-        }
-        return Ok(());
+            writeln!(out, "zlog stats: cache directory unavailable")
+        };
     };
-
-    let mut runs = 0u64;
-    let mut total_bytes = 0u64;
-    let mut total_events = 0u64;
-    let mut total_templates = 0u64;
-    let mut total_us = 0u64;
-    let mut cache_hits = 0u64;
-
+    let [mut runs, mut bytes, mut events, mut templates, mut us, mut hits] = [0u64; 6];
     if let Some((f, _)) = open_private_ro(&path) {
         let mut raw = String::new();
         let _ = f.take(MAX_TELEMETRY_BYTES + 4096).read_to_string(&mut raw);
         for line in raw.lines() {
-            runs += 1;
-            total_bytes += extract_u64_field(line, "\"bytes\":").unwrap_or(0);
-            total_events += extract_u64_field(line, "\"events\":").unwrap_or(0);
-            total_templates += extract_u64_field(line, "\"templates\":").unwrap_or(0);
-            total_us += extract_u64_field(line, "\"us\":").unwrap_or(0);
-            if line.contains("\"cache\":\"hit\"") || line.contains("\"cache\":\"append_delta\"") {
-                cache_hits += 1;
-            }
+            let f = |k| extract_u64_field(line, k).unwrap_or(0);
+            (runs, bytes, events) = (runs + 1, bytes + f("\"bytes\":"), events + f("\"events\":"));
+            (templates, us) = (templates + f("\"templates\":"), us + f("\"us\":"));
+            hits += u64::from(
+                line.contains("\"cache\":\"hit\"") || line.contains("\"cache\":\"append_delta\""),
+            );
         }
     }
-
-    // Approximate tokens saved: raw events (~25 tokens/event) vs compact 36-line digest (~450 tokens)
-    let raw_tokens_est = total_events.saturating_mul(25);
-    let digest_tokens_est = runs.saturating_mul(450);
-    let saved_tokens = raw_tokens_est.saturating_sub(digest_tokens_est);
-
+    let saved = events.saturating_mul(25).saturating_sub(runs.saturating_mul(450));
     if json {
-        writeln!(
-            out,
-            "{{\"telemetry_enabled\":{enabled},\"runs\":{runs},\"bytes_scanned\":{total_bytes},\"events_collapsed\":{total_events},\"templates_emitted\":{total_templates},\"cache_hits\":{cache_hits},\"total_ms\":{},\"est_tokens_saved\":{saved_tokens}}}",
-            total_us / 1000
-        )
+        let mut j = JsonOut::new();
+        j.obj(|o| {
+            o.bool("telemetry_enabled", enabled).num("runs", runs).num("bytes_scanned", bytes);
+            o.num("events_collapsed", events).num("templates_emitted", templates);
+            o.num("cache_hits", hits).num("total_ms", us / 1000).num("est_tokens_saved", saved);
+        });
+        j.finish_line(out)
     } else {
+        let st = if enabled {
+            "ENABLED via ZLOG_TELEMETRY=1"
+        } else {
+            "OFF by default (set ZLOG_TELEMETRY=1 to record)"
+        };
+        let mib = bytes as f64 / (1024.0 * 1024.0);
         writeln!(
             out,
-            "zlog --stats (local opt-in telemetry: {})",
-            if enabled {
-                "ENABLED via ZLOG_TELEMETRY=1"
-            } else {
-                "OFF by default (set ZLOG_TELEMETRY=1 to record)"
-            }
-        )?;
-        writeln!(
-            out,
-            "  recorded runs:      {runs} (cache/append hits: {cache_hits})\n  bytes distilled:    {:.2} MiB\n  events collapsed:   {total_events}\n  est. tokens saved:  ~{saved_tokens}",
-            total_bytes as f64 / (1024.0 * 1024.0),
+            "zlog --stats (local opt-in telemetry: {st})\n  recorded runs:      {runs} (cache/append hits: {hits})\n  bytes distilled:    {mib:.2} MiB\n  events collapsed:   {events}\n  est. tokens saved:  ~{saved}"
         )
     }
 }
 
 fn extract_u64_field(line: &str, key: &str) -> Option<u64> {
-    let idx = line.find(key)? + key.len();
-    let tail = &line.as_bytes()[idx..];
+    let tail = &line.as_bytes()[line.find(key)? + key.len()..];
     let len = tail.iter().take_while(|b| b.is_ascii_digit()).count();
     core::str::from_utf8(&tail[..len]).ok()?.parse().ok()
 }

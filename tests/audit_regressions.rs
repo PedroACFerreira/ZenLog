@@ -118,8 +118,10 @@ fn growing_log_mid_traceback_does_not_split_error_across_checkpoint() {
 
 #[test]
 fn volatile_tmp_normalization_and_leaf_only_uninstall_purge() {
+    #[cfg(unix)]
     assert!(is_volatile_tmp_path(Path::new("//tmp/sneaky")));
     assert!(is_volatile_tmp_path(Path::new("/var/../tmp/sneaky")));
+    assert!(is_volatile_tmp_path(Path::new(r"C:\Windows\Temp\sneaky")));
 
     let scratch = TestScratchDir::new("purge-safe");
     let custom_cache = scratch.path().join("shared_dir");
@@ -1011,4 +1013,361 @@ fn simd_drain_ansi_seam_audit_regressions() {
     let mut c_crlf = std::io::Cursor::new(&crlf_lb);
     let (s_crlf, _) = zenlog::stream::scan_reader_streaming(&mut c_crlf, 0, &ScanFilter::default());
     assert_eq!(f_crlf.state.total_events, s_crlf.total_events);
+}
+
+#[test]
+fn sha256_cross_os_guards_and_cli_equals_flags() {
+    use zenlog::{
+        auth::{sha256, sha256_hex_bytes},
+        cli::{CommandKind, parse_args},
+        sys::{is_dos_reserved_device, is_system_umbrella_str, is_volatile_tmp_path},
+    };
+
+    assert_eq!(
+        sha256_hex_bytes(&sha256(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex_bytes(&sha256(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex_bytes(&sha256(&vec![b'a'; 1_000_000])),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+
+    for bad in ["CON", "nul.log", "C:\\logs\\PRN.txt", "COM1", "LPT9.err", r"\\.\NUL", "CONIN$"] {
+        assert!(is_dos_reserved_device(Path::new(bad)), "expected reserved DOS device: {bad}");
+    }
+    for ok in ["console.log", "null.txt", "COM10.log", "/var/log/app.log"] {
+        assert!(!is_dos_reserved_device(Path::new(ok)), "unexpected DOS device match: {ok}");
+    }
+
+    for umb in [
+        "/",
+        "/home",
+        "C:\\",
+        "C:\\Users",
+        "C:\\Windows",
+        "C:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\ProgramData",
+        r"\\?\C:\Users",
+    ] {
+        assert!(is_system_umbrella_str(umb), "expected umbrella path: {umb}");
+    }
+    assert!(!is_system_umbrella_str("C:\\Users\\alice\\logs"));
+
+    for vol in ["/tmp/a", "/var/tmp/a", "/private/var/tmp/a", r"C:\Windows\Temp\a"] {
+        assert!(is_volatile_tmp_path(Path::new(vol)), "expected volatile tmp path: {vol}");
+    }
+
+    let mut st = zenlog::drain::DrainState::new();
+    let mut abuf = Vec::new();
+    st.ingest_single_raw_line(
+        1,
+        br"2026-12-30T00:00:01Z ERROR failed opening C:\service\logs\worker.log",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(st.clusters[0].template_string(), "failed opening <PATH>");
+
+    let o1 = parse_args(["--threads=2", "--budget=24", "--context=8", "around", "L10", "a.log"])
+        .expect("parse = flags");
+    assert_eq!(o1.threads, 2);
+    assert_eq!(o1.budget, 24);
+    assert!(matches!(o1.cmd, CommandKind::Around { context: 8, .. }));
+
+    let o2 = parse_args(["raw", "T1", "a.log", "--limit=5"]).expect("parse --limit=");
+    assert!(matches!(o2.cmd, CommandKind::Raw { limit: 5, .. }));
+
+    let o3 = parse_args(["--auto-update=status"]).expect("parse --auto-update=status");
+    assert!(matches!(o3.cmd, CommandKind::AutoUpdate { ref args } if args.len() == 1));
+
+    // Package-manager detector must leave ~/.local/bin standalone installs alone on Unix & Windows
+    use zenlog::self_update::is_package_managed_binary;
+    assert!(!is_package_managed_binary(Path::new("/home/alice/.local/bin/zlog")));
+    assert!(!is_package_managed_binary(Path::new(r"C:\Users\alice\.local\bin\zlog.exe")));
+    assert!(is_package_managed_binary(Path::new(r"C:\ProgramData\chocolatey\bin\zlog.exe")));
+    assert!(is_package_managed_binary(Path::new("/opt/homebrew/bin/zlog")));
+
+    // JSONL UTF-16 surrogate pairs (\uD83D\uDD25 = 🔥, \uD83D\uDE80 = 🚀) + \b and \f escapes
+    let jl = br#"{"ts":"2026-12-30T00:00:02Z","level":"error","msg":"alert \uD83D\uDD25\uD83D\uDE80 a\bb\fc"}"#;
+    let parsed = zenlog::simd::parse_line(jl);
+    assert_eq!(parsed.owned_body.as_deref(), Some("alert 🔥🚀 a\x08b\x0cc"));
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_file_url_self_update_and_autoupdate_roundtrip() {
+    use std::{
+        io::Write as _,
+        os::unix::fs::{PermissionsExt, symlink},
+        path::PathBuf,
+        process::Command,
+        time::{Duration, SystemTime},
+    };
+
+    fn ustar_entry(path: &str, data: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 512];
+        let pb = path.as_bytes();
+        hdr[..pb.len()].copy_from_slice(pb);
+        hdr[100..108].copy_from_slice(b"0000755\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let sz = format!("{:011o}\0", data.len());
+        hdr[124..136].copy_from_slice(sz.as_bytes());
+        hdr[136..148].copy_from_slice(b"14700000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        let chk = format!("{sum:06o}\0 ");
+        hdr[148..156].copy_from_slice(chk.as_bytes());
+        let mut out = hdr.to_vec();
+        out.extend_from_slice(data);
+        let pad = (512 - (data.len() % 512)) % 512;
+        out.extend(core::iter::repeat_n(0u8, pad));
+        out
+    }
+
+    let scratch = TestScratchDir::new("self-update-e2e");
+    let cache_dir = scratch.path().join("cache");
+    let cfg_dir = scratch.path().join("cfg");
+    let repo_dir = scratch.path().join("releases");
+    let install_dir = scratch.path().join("bin");
+    for d in [&cache_dir, &cfg_dir, &repo_dir, &install_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let zlog = PathBuf::from(env!("CARGO_BIN_EXE_zlog"));
+    let target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+    let base_url = format!("file://{}", repo_dir.display());
+    let cmd_base = || {
+        let mut c = Command::new(&zlog);
+        c.env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_CONFIG_DIR", &cfg_dir)
+            .env("ZLOG_UPDATE_INSTALL_DIR", &install_dir)
+            .env("ZLOG_UPDATE_TARGET", &target)
+            .env("ZLOG_UPDATE_BASE_URL", &base_url)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .env_remove("ZLOG_OFFLINE");
+        c
+    };
+
+    // 1. Doctor reports auto-update in both human and JSON modes
+    let doc_txt = cmd_base().arg("--doctor").output().unwrap();
+    assert!(doc_txt.status.success());
+    assert!(String::from_utf8_lossy(&doc_txt.stdout).contains("auto-update:"));
+    let doc_json = cmd_base().args(["--doctor", "--json"]).output().unwrap();
+    assert!(doc_json.status.success());
+    assert!(String::from_utf8_lossy(&doc_json.stdout).contains("\"auto_update\":"));
+
+    // 2. --auto-update off -> status -> on + ZLOG_OFFLINE=1 skip
+    assert!(cmd_base().args(["--auto-update", "off"]).output().unwrap().status.success());
+    let st_off = cmd_base().args(["--auto-update", "status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&st_off.stdout).contains("config file"));
+    assert!(cmd_base().args(["--auto-update", "on"]).output().unwrap().status.success());
+    let off_skip = cmd_base().env("ZLOG_OFFLINE", "1").arg("--update").output().unwrap();
+    assert!(off_skip.status.success());
+    assert!(String::from_utf8_lossy(&off_skip.stdout).contains("ZLOG_OFFLINE=1"));
+
+    // 3. --update --check up-to-date vs newer tag
+    let chk_same = cmd_base()
+        .env("ZLOG_UPDATE_LATEST_TAG", format!("v{}", env!("CARGO_PKG_VERSION")))
+        .args(["--update", "--check"])
+        .output()
+        .unwrap();
+    assert!(chk_same.status.success());
+    assert!(String::from_utf8_lossy(&chk_same.stdout).contains("is up to date"));
+
+    let chk_new = cmd_base()
+        .env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0")
+        .args(["--update", "--check"])
+        .output()
+        .unwrap();
+    assert!(chk_new.status.success());
+    assert!(String::from_utf8_lossy(&chk_new.stdout).contains("Update available"));
+
+    // 4. Build a valid archive + tampered SHA256SUMS -> must reject!
+    let stem = format!("zenlog-99.0.0-{target}");
+    let archive_name = format!("{stem}.tar.gz");
+    let archive_path = repo_dir.join(&archive_name);
+    let stage_root = scratch.path().join("pkg");
+    let stage_pkg = stage_root.join(&stem);
+    fs::create_dir_all(&stage_pkg).unwrap();
+    fs::copy(&zlog, stage_pkg.join("zlog")).unwrap();
+    assert!(
+        Command::new("tar")
+            .args([
+                "-czf",
+                archive_path.to_str().unwrap(),
+                "-C",
+                stage_root.to_str().unwrap(),
+                &stem
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let real_sha =
+        zenlog::auth::sha256_hex_bytes(&zenlog::auth::sha256(&fs::read(&archive_path).unwrap()));
+
+    fs::write(repo_dir.join("SHA256SUMS"), format!("{}  {archive_name}\n", "0".repeat(64)))
+        .unwrap();
+    let bad_sha =
+        cmd_base().env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0").arg("--update").output().unwrap();
+    assert!(!bad_sha.status.success());
+    assert!(String::from_utf8_lossy(&bad_sha.stderr).contains("SHA-256 mismatch"));
+    assert!(!install_dir.join("zlog").exists());
+
+    // 5. Valid SHA256SUMS -> installs verified binary atomically WITHOUT chmod 0700 on install_dir!
+    fs::set_permissions(&install_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo_dir.join("SHA256SUMS"), format!("{real_sha}  {archive_name}\n")).unwrap();
+    let bad_tgt = cmd_base()
+        .env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0")
+        .env("ZLOG_UPDATE_TARGET", "x")
+        .arg("--update")
+        .output()
+        .unwrap();
+    assert!(!bad_tgt.status.success());
+
+    let good_upd =
+        cmd_base().env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0").arg("--update").output().unwrap();
+    assert!(good_upd.status.success(), "stderr: {}", String::from_utf8_lossy(&good_upd.stderr));
+    assert!(String::from_utf8_lossy(&good_upd.stdout).contains("SHA-256 verified"));
+    assert_eq!(
+        fs::metadata(&install_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "zlog --update must NEVER chmod 0700 the user's install dir (~/.local/bin)"
+    );
+    let installed = install_dir.join("zlog");
+    assert!(installed.is_file());
+    assert!(
+        Command::new(&installed)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Symlinked parent (macOS /var -> /private/var & dotfile-symlinked ~/.config) + preserved 0755 parent
+    let real_parent = scratch.path().join("private_var_folders");
+    fs::create_dir_all(&real_parent).unwrap();
+    fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let sym_parent = scratch.path().join("var_folders_link");
+    symlink(&real_parent, &sym_parent).unwrap();
+    let canon_leaf = zenlog::sys::canonicalize_existing_prefix(&sym_parent.join("zlog/v1"));
+    assert_eq!(canon_leaf, fs::canonicalize(&real_parent).unwrap().join("zlog/v1"));
+    zenlog::sys::create_private_dir_all(&canon_leaf).unwrap();
+    assert_eq!(fs::metadata(&real_parent).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&canon_leaf).unwrap().permissions().mode() & 0o777, 0o700);
+
+    // Round-2: <symlink_to_subdir>/.. pointing to `/` must be caught by check_umbrella_dir!
+    let sym_usr = scratch.path().join("sym_to_usr");
+    symlink(Path::new("/usr"), &sym_usr).unwrap();
+    assert!(
+        zenlog::sys::check_umbrella_dir(&sym_usr.join(".."), None).is_err(),
+        "<symlink_to_usr>/.. resolves to / and must be blocked as umbrella root"
+    );
+
+    // Round-2: dotfile-symlinked ~/.config/zlog AND ~/.claude must work with --auto-update & --audit-agents --fix
+    let dotfiles = scratch.path().join("dotfiles");
+    let dot_zlog = dotfiles.join("zlog-cfg");
+    let dot_claude = dotfiles.join("claude-cfg");
+    let dot_home = scratch.path().join("dot-home");
+    fs::create_dir_all(&dot_zlog).unwrap();
+    fs::create_dir_all(&dot_claude).unwrap();
+    fs::create_dir_all(dot_home.join(".config")).unwrap();
+    symlink(&dot_zlog, dot_home.join(".config/zlog")).unwrap();
+    symlink(&dot_claude, dot_home.join(".claude")).unwrap();
+    let sym_au = Command::new(&zlog)
+        .env("HOME", &dot_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("ZLOG_CONFIG_DIR")
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--auto-update", "off"])
+        .output()
+        .unwrap();
+    assert!(sym_au.status.success(), "stderr: {}", String::from_utf8_lossy(&sym_au.stderr));
+    assert!(dot_zlog.join("autoupdate").is_file());
+
+    let sym_ag = Command::new(&zlog)
+        .env("ZLOG_AGENT_HOME", &dot_home)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--audit-agents", "--fix"])
+        .output()
+        .unwrap();
+    assert!(sym_ag.status.success(), "stderr: {}", String::from_utf8_lossy(&sym_ag.stderr));
+    assert!(dot_claude.join("skills/zenlog/SKILL.md").is_file());
+    assert!(
+        Command::new(&zlog)
+            .env("ZLOG_AGENT_HOME", &dot_home)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("--unwire-agents")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!dot_claude.join("skills/zenlog/SKILL.md").exists());
+
+    // Future-dated stamp (> now + 60s) must be treated as expired
+    let fut_stamp = scratch.path().join("future.stamp");
+    let f = fs::File::create(&fut_stamp).unwrap();
+    f.set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
+    drop(f);
+    assert_eq!(zenlog::sys::modified_within(&fut_stamp, Duration::from_secs(86_400)), Some(false));
+
+    // Real scripts/install.sh install -> upgrade over existing -> uninstall smoke test
+    let bundle_dir = scratch.path().join("bundle");
+    let sh_prefix = scratch.path().join("sh-bin");
+    let sh_home = scratch.path().join("sh-home");
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::create_dir_all(&sh_home).unwrap();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    fs::copy(repo_root.join("scripts/install.sh"), bundle_dir.join("install.sh")).unwrap();
+    fs::copy(&zlog, bundle_dir.join("zlog")).unwrap();
+    for step_args in [
+        vec!["--prefix", sh_prefix.to_str().unwrap()],
+        vec!["--prefix", sh_prefix.to_str().unwrap()],
+        vec!["--prefix", sh_prefix.to_str().unwrap(), "--uninstall"],
+    ] {
+        let out = Command::new("bash")
+            .arg(bundle_dir.join("install.sh"))
+            .args(&step_args)
+            .env("HOME", &sh_home)
+            .env("TMPDIR", scratch.path())
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install.sh {:?} failed: {}",
+            step_args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!sh_prefix.join("zlog").exists());
+
+    // 6. Traversal archive (`a/../../evil`) with matching SHA-256 -> must refuse before unpacking!
+    let mut tar_raw = ustar_entry("a/../../evil", b"pwn");
+    tar_raw.extend_from_slice(&[0u8; 1024]);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&tar_raw).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    let trav_sha = zenlog::auth::sha256_hex_bytes(&zenlog::auth::sha256(&gz_bytes));
+    fs::write(&archive_path, &gz_bytes).unwrap();
+    fs::write(repo_dir.join("SHA256SUMS"), format!("{trav_sha}  {archive_name}\n")).unwrap();
+    let bad_trav =
+        cmd_base().env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0").arg("--update").output().unwrap();
+    assert!(!bad_trav.status.success());
+    assert!(String::from_utf8_lossy(&bad_trav.stderr).contains("unsafe paths"));
 }

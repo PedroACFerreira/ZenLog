@@ -1,22 +1,29 @@
 //! High-speed zero-allocation SIMD/SWAR Drain-style log template clustering engine.
 //! Masks dynamic tokens (`<UUID>`, `<HEX>`, `<IP>`, `<DUR>`, `<SIZE>`, `<PATH>`, `<URL>`, `<NUM>`)
-//! via zero-copy `Copy` slice descriptors (`TokPiece<'a>`) so 99.99% of log lines execute with
-//! zero heap allocations.
+//! via zero-copy `Copy` slice descriptors (`TokPiece`) so 99.99% of lines execute with zero heap allocs.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     hash::{BuildHasher, Hasher},
 };
 
 use crate::{
     auth::{mix64, rapid_hash64},
-    multiline::LogicalEvent,
+    multiline::{LogicalEvent, MAX_EVENT_BYTES, truncate_utf8_bytes, utf8_floor_boundary},
     simd::{ChunkHazards, ParsedLine, Severity, parse_line, strip_ansi},
     sketch::{Hll10, TimeHistogram, render_sparkline},
 };
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FxHasher(u64);
+
+impl FxHasher {
+    #[inline(always)]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
 
 impl Hasher for FxHasher {
     #[inline(always)]
@@ -25,22 +32,19 @@ impl Hasher for FxHasher {
     }
     #[inline(always)]
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
+        bytes.iter().for_each(|&b| self.mix(u64::from(b)));
     }
     #[inline(always)]
     fn write_u8(&mut self, i: u8) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.mix(u64::from(i));
     }
     #[inline(always)]
     fn write_u32(&mut self, i: u32) {
-        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.mix(u64::from(i));
     }
     #[inline(always)]
     fn write_u64(&mut self, i: u64) {
-        // `exact_map` keys are ALREADY 64-bit `mix64` hashes — 1 multiply-xor instead of 24-round SipHash!
-        self.0 = (self.0 ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.mix(i);
     }
 }
 
@@ -66,26 +70,27 @@ const SOFT_STATE_BYTES: usize = 384 * 1024;
 const MAX_STATE_BYTES: usize = 640 * 1024;
 const MERGE_SOFT_BYTES: usize = 512 * 1024;
 const MERGE_HARD_BYTES: usize = 896 * 1024;
+const SIG_CACHE_LEN: usize = 256;
 
 #[inline]
 fn template_similarity_matches(n_toks: usize, sim_static: usize, total_static: usize) -> bool {
-    // Only merge 2-token templates when 1 token matches statically AND the other token is ALREADY
-    // a variable (`total_static == 1`), so `ERROR disk full` + `ERROR disk corrupt` NEVER merge!
     (sim_static >= 2 && sim_static * 5 >= n_toks.max(total_static) * 3)
         || (n_toks == 2 && sim_static == 1 && total_static == 1)
 }
 
 #[inline]
 fn cluster_byte_footprint(cl: &TemplateCluster) -> usize {
-    let tok_bytes: usize = cl.tokens.iter().map(|t| t.len() + 24).sum();
-    tok_bytes + cl.sample_body.len() + cl.sample_multiline.as_ref().map_or(0, String::len) + 192
+    cl.tokens.iter().map(|t| t.len() + 24).sum::<usize>()
+        + cl.sample_body.len()
+        + cl.sample_multiline.as_ref().map_or(0, String::len)
+        + 192
 }
 
 fn clamp_sample_body(s: &str) -> String {
     if s.len() <= MAX_SAMPLE_BODY_BYTES {
         return s.to_string();
     }
-    let cut = crate::multiline::utf8_floor_boundary_pub(s, MAX_SAMPLE_BODY_BYTES);
+    let cut = utf8_floor_boundary(s, MAX_SAMPLE_BODY_BYTES);
     let mut out = String::with_capacity(cut + 14);
     out.push_str(&s[..cut]);
     out.push_str("...[truncated]");
@@ -95,15 +100,31 @@ fn clamp_sample_body(s: &str) -> String {
 fn clamp_opt_multiline(opt: Option<String>) -> Option<String> {
     opt.map(|mut s| {
         if s.len() > MAX_SAMPLE_MULTILINE_BYTES {
-            let cut = crate::multiline::utf8_floor_boundary_pub(&s, MAX_SAMPLE_MULTILINE_BYTES);
-            s.truncate(cut);
+            s.truncate(utf8_floor_boundary(&s, MAX_SAMPLE_MULTILINE_BYTES));
             s.push_str("\n...[truncated]");
         }
         s
     })
 }
 
-#[derive(Clone, Debug)]
+#[inline]
+fn attach_sample_multiline(
+    dst: &mut TemplateCluster,
+    ft: Option<String>,
+    retained: &mut usize,
+    cap: usize,
+) {
+    if dst.sample_multiline.is_none()
+        && let Some(s) = ft
+        && *retained + s.len() <= cap
+    {
+        *retained += s.len();
+        dst.sample_multiline = Some(s);
+        dst.is_multiline = true;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct TemplateCluster {
     pub sig_hash: u64,
     pub severity: Severity,
@@ -129,19 +150,30 @@ impl TemplateCluster {
 
     pub fn sparkline(&self) -> String {
         if self.time_slots.iter().all(|&x| x == 0) {
-            return String::new();
+            String::new()
+        } else {
+            render_sparkline(&self.time_slots)
         }
-        render_sparkline(&self.time_slots)
     }
 
     pub fn short_id_hex(&self) -> String {
         format!("{:04x}", self.sig_hash & 0xffff)
     }
 
+    fn generalize(&mut self, same: impl Fn(usize, &str) -> bool) -> u64 {
+        for i in 0..self.tokens.len() {
+            if !same(i, &self.tokens[i]) {
+                self.tokens[i] = "<*>".to_string();
+                self.is_var[i] = true;
+            }
+        }
+        self.sig_hash = compute_cluster_sig_hash(self.severity, &self.tokens);
+        self.sig_hash
+    }
+
     pub fn best_static_literal(&self) -> String {
-        let mut best = String::new();
-        let mut cur = String::new();
-        for (tok, &var) in self.tokens.iter().zip(self.is_var.iter()) {
+        let (mut best, mut cur) = (String::new(), String::new());
+        for (tok, &var) in self.tokens.iter().zip(&self.is_var) {
             if !var && !tok.contains('<') {
                 if !cur.is_empty() {
                     cur.push(' ');
@@ -156,9 +188,7 @@ impl TemplateCluster {
         }
         if best.is_empty() {
             for tok in &self.tokens {
-                if let Some(idx) = tok.find('<')
-                    && idx > best.len()
-                {
+                if let Some(idx) = tok.find('<').filter(|&i| i > best.len()) {
                     best = tok[..idx].to_string();
                 }
             }
@@ -167,21 +197,28 @@ impl TemplateCluster {
     }
 
     #[inline]
+    fn touch(&mut self, count: u64, first_l: u64, last_l: u64, ts_ms: Option<i64>) {
+        self.count += count;
+        self.first_line = self.first_line.min(first_l);
+        self.last_line = self.last_line.max(last_l);
+        if let Some(ts) = ts_ms {
+            self.record_ts(ts);
+        }
+    }
+
+    #[inline]
     fn record_ts(&mut self, ts_ms: i64) {
         self.first_ts_ms = Some(self.first_ts_ms.map_or(ts_ms, |a| a.min(ts_ms)));
         self.last_ts_ms = Some(self.last_ts_ms.map_or(ts_ms, |a| a.max(ts_ms)));
         if self.slot_span_ms == 0 {
-            self.slot_min_ms = ts_ms;
-            self.slot_span_ms = 1_024;
+            (self.slot_min_ms, self.slot_span_ms) = (ts_ms, 1_024);
             self.time_slots[0] += 1;
             return;
         }
+        let end = self.slot_min_ms.saturating_add(self.slot_span_ms.saturating_mul(16));
         if ts_ms < self.slot_min_ms {
-            self.rescale_slots(
-                ts_ms,
-                self.slot_min_ms.saturating_add(self.slot_span_ms.saturating_mul(16)),
-            );
-        } else if ts_ms >= self.slot_min_ms.saturating_add(self.slot_span_ms.saturating_mul(16)) {
+            self.rescale_slots(ts_ms, end);
+        } else if ts_ms >= end {
             self.rescale_slots(self.slot_min_ms, ts_ms);
         }
         let delta = (ts_ms - self.slot_min_ms).max(0) as u64;
@@ -194,28 +231,26 @@ impl TemplateCluster {
         self.time_slots[idx] += 1;
     }
 
+    fn absorb_slots(&mut self, src_min: i64, src_span: i64, src: &[u64; 16]) {
+        let dst_span = self.slot_span_ms.max(1) as u64;
+        for (i, &cnt) in src.iter().enumerate() {
+            if cnt != 0 {
+                let mid = src_min
+                    .saturating_add((i as i64).saturating_mul(src_span))
+                    .saturating_add(src_span / 2);
+                let du = if mid <= self.slot_min_ms { 0 } else { mid.abs_diff(self.slot_min_ms) };
+                self.time_slots[((du / dst_span).min(15)) as usize] += cnt;
+            }
+        }
+    }
+
     fn rescale_slots(&mut self, new_min: i64, new_max: i64) {
         let diff_u = if new_max <= new_min { 0 } else { new_max.abs_diff(new_min) };
-        let min_span_u = self.slot_span_ms.max(1) as u64;
-        let raw_span = (diff_u.saturating_add(15) / 16).max(min_span_u).max(1);
-        let new_span_u = raw_span.checked_next_power_of_two().unwrap_or(1 << 62);
-        let new_span = new_span_u as i64;
-        let mut next = [0u64; 16];
-        for i in 0..16 {
-            if self.time_slots[i] == 0 {
-                continue;
-            }
-            let mid = self
-                .slot_min_ms
-                .saturating_add((i as i64).saturating_mul(self.slot_span_ms))
-                .saturating_add(self.slot_span_ms / 2);
-            let delta_u = if mid <= new_min { 0 } else { mid.abs_diff(new_min) };
-            let dst = ((delta_u / new_span_u).min(15)) as usize;
-            next[dst] += self.time_slots[i];
-        }
-        self.slot_min_ms = new_min;
-        self.slot_span_ms = new_span;
-        self.time_slots = next;
+        let raw_span = (diff_u.saturating_add(15) / 16).max(self.slot_span_ms.max(1) as u64);
+        let new_span = (raw_span.checked_next_power_of_two().unwrap_or(1 << 62)) as i64;
+        let (old_min, old_span, old_slots) = (self.slot_min_ms, self.slot_span_ms, self.time_slots);
+        (self.slot_min_ms, self.slot_span_ms, self.time_slots) = (new_min, new_span, [0; 16]);
+        self.absorb_slots(old_min, old_span, &old_slots);
     }
 }
 
@@ -229,17 +264,24 @@ pub struct FirstFailureRecord {
     pub preceding_healthy_events: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Default)]
+pub struct FilterRef<'a> {
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub min_sev: Option<Severity>,
+    pub grep_sub: Option<&'a str>,
+}
+
+#[derive(Clone, Default)]
 pub struct DrainState {
     pub clusters: Vec<TemplateCluster>,
     pub(crate) exact_map: HashMap<u64, usize, FxBuildHasher>,
     pub(crate) buckets: HashMap<(u8, u8, u32), Vec<usize>, FxBuildHasher>,
-    pub(crate) sig_cache: [(u64, u32); 64],
+    pub(crate) sig_cache: [[(u64, u32); 32]; 8],
     pub timeline: TimeHistogram,
     pub unique_raw_hll: Hll10,
     pub hazards: ChunkHazards,
     pub raw_lf_count: u64,
-    pub logical_start_lf_delta: u64,
     pub total_events: u64,
     pub total_lines_in_events: u64,
     pub level_counts: [u64; 6],
@@ -250,33 +292,31 @@ pub struct DrainState {
     pub retained_bytes: usize,
 }
 
-impl Default for DrainState {
-    fn default() -> Self {
-        Self {
-            clusters: Vec::new(),
-            exact_map: HashMap::default(),
-            buckets: HashMap::default(),
-            sig_cache: [(0, u32::MAX); 64],
-            timeline: TimeHistogram::default(),
-            unique_raw_hll: Hll10::default(),
-            hazards: ChunkHazards::default(),
-            raw_lf_count: 0,
-            logical_start_lf_delta: 0,
-            total_events: 0,
-            total_lines_in_events: 0,
-            level_counts: [0; 6],
-            first_failure: None,
-            healthy_before_failure: 0,
-            overflow_events: 0,
-            truncated_stream: false,
-            retained_bytes: 0,
-        }
-    }
-}
-
 impl DrainState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline(always)]
+    fn sig_get(&self, h: u64) -> (usize, (u64, u32)) {
+        let i = ((h ^ (h >> 32)) as usize) & (SIG_CACHE_LEN - 1);
+        (i, self.sig_cache[i >> 5][i & 31])
+    }
+
+    #[inline(always)]
+    fn sig_put(&mut self, i: usize, h: u64, idx: usize) {
+        self.sig_cache[i >> 5][i & 31] = (h, (idx + 1) as u32);
+    }
+
+    pub(crate) fn reset_single_probe(&mut self) {
+        self.clusters.clear();
+        self.exact_map.clear();
+        self.buckets.clear();
+        self.sig_cache = Default::default();
+        (self.total_events, self.total_lines_in_events) = (0, 0);
+        (self.healthy_before_failure, self.overflow_events, self.retained_bytes) = (0, 0, 0);
+        self.level_counts = [0; 6];
+        self.first_failure = None;
     }
 
     pub fn offset_lines(&mut self, base_line_offset: u64) {
@@ -292,32 +332,45 @@ impl DrainState {
         }
     }
 
+    pub fn merge_next_file(&mut self, mut next: DrainState, cum_lines: &mut u64) {
+        next.offset_lines(*cum_lines);
+        *cum_lines += next.raw_lf_count.max(next.total_lines_in_events);
+        self.raw_lf_count = *cum_lines;
+        self.merge_ordered(next);
+    }
+
+    #[inline]
+    fn push_bucket(&mut self, bkey: (u8, u8, u32), idx: usize) {
+        let bvec = self.buckets.entry(bkey).or_default();
+        if bvec.len() < MAX_BUCKET_PROBES * 2 {
+            bvec.push(idx);
+        }
+    }
+
     pub fn rebuild_lookup_tables(&mut self) {
         self.exact_map.clear();
         self.buckets.clear();
-        self.sig_cache = [(0, u32::MAX); 64];
+        self.sig_cache = Default::default();
         let mut retained = self
             .first_failure
             .as_ref()
             .map_or(0, |ff| ff.summary.len() + ff.full_text.as_ref().map_or(0, String::len) + 64);
-        for (idx, cl) in self.clusters.iter().enumerate() {
-            let tok_bytes: usize = cl.tokens.iter().map(|t| t.len() + 24).sum();
-            retained += tok_bytes
-                + cl.sample_body.len()
-                + cl.sample_multiline.as_ref().map_or(0, String::len)
-                + 192;
-            self.exact_map.insert(cl.sig_hash, idx);
-            let anchor_h = anchor_string_hash(&cl.tokens, &cl.is_var);
-            let bkey = (cl.severity as u8, cl.tokens.len() as u8, anchor_h);
-            let bvec = self.buckets.entry(bkey).or_default();
-            if bvec.len() < MAX_BUCKET_PROBES * 2 {
-                bvec.push(idx);
-            }
+        for idx in 0..self.clusters.len() {
+            let bkey = {
+                let cl = &self.clusters[idx];
+                retained += cluster_byte_footprint(cl);
+                self.exact_map.insert(cl.sig_hash, idx);
+                (
+                    cl.severity as u8,
+                    cl.tokens.len().min(255) as u8,
+                    anchor_string_hash(&cl.tokens, &cl.is_var),
+                )
+            };
+            self.push_bucket(bkey, idx);
         }
         self.retained_bytes = retained;
     }
 
-    /// Zero-allocation fast path for single-line log events (`&[u8]`).
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_single_raw_line(
@@ -330,223 +383,121 @@ impl DrainState {
         min_sev: Option<Severity>,
         grep_sub: Option<&str>,
     ) {
-        self.ingest_single_raw_line_ex(
-            line_no,
-            raw_line,
-            ansi_scratch,
-            since_ms,
-            until_ms,
-            min_sev,
-            grep_sub,
-            false,
-        );
+        let flt = FilterRef { since_ms, until_ms, min_sev, grep_sub };
+        self.ingest_single_raw_line_ex(line_no, raw_line, ansi_scratch, flt, false);
     }
 
-    /// Zero-allocation fast path with optional SIMD-verified pure-ASCII + ANSI-free hint.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn ingest_single_raw_line_ex(
         &mut self,
         line_no: u64,
-        raw_line: &[u8],
+        line: &[u8],
         ansi_scratch: &mut Vec<u8>,
-        since_ms: Option<i64>,
-        until_ms: Option<i64>,
-        min_sev: Option<Severity>,
-        grep_sub: Option<&str>,
+        flt: FilterRef<'_>,
         known_clean_ascii: bool,
     ) {
-        let line = raw_line;
         if line.is_empty() {
             return;
         }
         let clean = if known_clean_ascii { line } else { strip_ansi(line, ansi_scratch) };
-        let parsed: ParsedLine<'_> = parse_line(clean);
-        if let Some(pat) = grep_sub
-            && !crate::multiline::raw_line_matches_grep(clean, &parsed, pat.as_bytes())
-        {
+        if clean.iter().all(u8::is_ascii_whitespace) {
             return;
         }
-        let pre_matched = grep_sub.map(|_| true);
-        if parsed.json_stack.is_some() {
-            let body_s = crate::multiline::clamp_utf8(parsed.body_bytes(), 4096);
-            let mut full = body_s.clone();
-            if let Some(st) = parsed.json_stack {
-                full.push('\n');
-                let keep = crate::multiline::utf8_floor_boundary_pub(
-                    &st,
-                    st.len().min(crate::multiline::MAX_EVENT_BYTES.saturating_sub(full.len())),
-                );
-                full.push_str(&st[..keep]);
+        let mut pre_matched = None;
+        if let Some(pat) = flt.grep_sub {
+            let pb = pat.as_bytes();
+            let raw_safe = memchr::memchr(b'\\', clean).is_none()
+                && (!clean.trim_ascii_start().starts_with(b"{")
+                    || !pb.iter().any(|&c| matches!(c, b'|' | b'=' | b':')));
+            if raw_safe {
+                if !contains_ascii_nocase(truncate_utf8_bytes(clean, MAX_EVENT_BYTES), pb) {
+                    return;
+                }
+                pre_matched = Some(true);
             }
-            self.ingest_event(
-                LogicalEvent {
-                    start_line: line_no,
-                    line_count: 1,
-                    ts_ms: parsed.ts_ms,
-                    severity: parsed.severity,
-                    primary_body: body_s,
-                    full_text: Some(full),
-                    is_multiline: true,
-                    grep_matched: pre_matched,
-                },
-                since_ms,
-                until_ms,
-                min_sev,
-                grep_sub,
-            );
-            return;
         }
-
-        if known_clean_ascii && parsed.owned_body.is_none() {
+        let parsed: ParsedLine<'_> = parse_line(clean);
+        if let Some(pat) = flt.grep_sub
+            && pre_matched.is_none()
+        {
+            if !crate::multiline::raw_line_matches_grep(clean, &parsed, pat.as_bytes()) {
+                return;
+            }
+            pre_matched = Some(true);
+        }
+        let meta = (line_no, 1, parsed.ts_ms, parsed.severity);
+        if let Some(ref st) = parsed.json_stack {
+            let body_s = crate::multiline::clamp_utf8(parsed.body_bytes(), 4096);
+            let full = crate::multiline::join_json_stack(&body_s, st);
+            return self.ingest_borrowed(meta, &body_s, Some(full), true, pre_matched, flt);
+        }
+        let body_cow: Cow<'_, str> = if known_clean_ascii && parsed.owned_body.is_none() {
             let b = parsed.body;
-            // SAFETY: `known_clean_ascii` guarantees every byte in `raw_line` (and any subslice `parsed.body`) is `< 0x80`!
-            let clamped = unsafe { core::str::from_utf8_unchecked(&b[..b.len().min(4096)]) };
-            self.ingest_borrowed(
-                line_no,
-                1,
-                parsed.ts_ms,
-                parsed.severity,
-                clamped,
-                None,
-                false,
-                pre_matched,
-                since_ms,
-                until_ms,
-                min_sev,
-                grep_sub,
-            );
-            return;
-        }
-
-        let raw_body = parsed.body_bytes();
-        let body_trunc = crate::multiline::truncate_utf8_bytes(raw_body, 4096);
-        if let Ok(clamped) = core::str::from_utf8(body_trunc) {
-            self.ingest_borrowed(
-                line_no,
-                1,
-                parsed.ts_ms,
-                parsed.severity,
-                clamped,
-                None,
-                false,
-                pre_matched,
-                since_ms,
-                until_ms,
-                min_sev,
-                grep_sub,
-            );
+            Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(&b[..b.len().min(4096)]) })
         } else {
-            let lossy = String::from_utf8_lossy(body_trunc);
-            self.ingest_borrowed(
-                line_no,
-                1,
-                parsed.ts_ms,
-                parsed.severity,
-                &lossy,
-                None,
-                false,
-                pre_matched,
-                since_ms,
-                until_ms,
-                min_sev,
-                grep_sub,
-            );
-        }
+            String::from_utf8_lossy(truncate_utf8_bytes(parsed.body_bytes(), 4096))
+        };
+        self.ingest_borrowed(meta, &body_cow, None, false, pre_matched, flt);
     }
 
-    pub fn ingest_event(
-        &mut self,
-        ev: LogicalEvent,
-        since_ms: Option<i64>,
-        until_ms: Option<i64>,
-        min_sev: Option<Severity>,
-        grep_sub: Option<&str>,
-    ) {
+    #[inline]
+    pub fn ingest_event(&mut self, ev: LogicalEvent, flt: FilterRef<'_>) {
+        let meta = (ev.start_line, ev.line_count, ev.ts_ms, ev.severity);
         self.ingest_borrowed(
-            ev.start_line,
-            ev.line_count,
-            ev.ts_ms,
-            ev.severity,
+            meta,
             &ev.primary_body,
             ev.full_text,
             ev.is_multiline,
             ev.grep_matched,
-            since_ms,
-            until_ms,
-            min_sev,
-            grep_sub,
+            flt,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn ingest_borrowed(
         &mut self,
-        start_line: u64,
-        line_count: u32,
-        ts_ms: Option<i64>,
-        severity: Severity,
+        (start_line, line_count, ts_ms, severity): (u64, u32, Option<i64>, Severity),
         primary_body: &str,
         full_text: Option<String>,
         is_multiline: bool,
         grep_matched: Option<bool>,
-        since_ms: Option<i64>,
-        until_ms: Option<i64>,
-        min_sev: Option<Severity>,
-        grep_sub: Option<&str>,
+        flt: FilterRef<'_>,
     ) {
-        if let Some(s) = since_ms
-            && ts_ms.is_some_and(|t| t < s)
+        if flt.since_ms.is_some_and(|s| ts_ms.is_some_and(|t| t < s))
+            || flt.until_ms.is_some_and(|u| ts_ms.is_some_and(|t| t > u))
+            || flt.min_sev.is_some_and(|ms| severity < ms)
         {
             return;
         }
-        if let Some(u) = until_ms
-            && ts_ms.is_some_and(|t| t > u)
+        if let Some(pat) = flt.grep_sub
+            && !grep_matched.unwrap_or_else(|| {
+                let pb = pat.as_bytes();
+                contains_ascii_nocase(primary_body.as_bytes(), pb)
+                    || full_text.as_ref().is_some_and(|ft| contains_ascii_nocase(ft.as_bytes(), pb))
+            })
         {
             return;
-        }
-        if let Some(ms) = min_sev
-            && severity < ms
-        {
-            return;
-        }
-        if let Some(pat) = grep_sub {
-            let ok = grep_matched.unwrap_or_else(|| {
-                contains_ascii_nocase(primary_body.as_bytes(), pat.as_bytes())
-                    || full_text
-                        .as_ref()
-                        .is_some_and(|ft| contains_ascii_nocase(ft.as_bytes(), pat.as_bytes()))
-            });
-            if !ok {
-                return;
-            }
         }
 
         self.total_events += 1;
         self.total_lines_in_events += u64::from(line_count);
         self.level_counts[severity as usize] += 1;
-        let body_h = rapid_hash64(primary_body.as_bytes());
-        self.unique_raw_hll.insert_hash(body_h);
+        self.unique_raw_hll.insert_hash(rapid_hash64(primary_body.as_bytes()));
 
         let mut full_text = if is_multiline { clamp_opt_multiline(full_text) } else { None };
-
+        let is_err = severity.is_error_or_fatal();
         if let Some(ts) = ts_ms {
-            self.timeline.record(ts, severity.is_error_or_fatal());
+            self.timeline.record(ts, is_err);
         }
-
         if self.first_failure.is_none() {
-            if severity.is_error_or_fatal() {
-                let summary = clamp_sample_body(primary_body);
-                let ff_full = full_text.clone();
-                self.retained_bytes += summary.len() + ff_full.as_ref().map_or(0, String::len) + 64;
-                self.first_failure = Some(FirstFailureRecord {
-                    line_no: start_line,
+            if is_err {
+                self.record_first_failure(
+                    start_line,
                     ts_ms,
                     severity,
-                    summary,
-                    full_text: ff_full,
-                    preceding_healthy_events: self.healthy_before_failure,
-                });
+                    primary_body,
+                    full_text.clone(),
+                );
             } else {
                 self.healthy_before_failure += 1;
             }
@@ -555,50 +506,71 @@ impl DrainState {
         let body_c = if primary_body.len() <= 32_768 {
             primary_body
         } else {
-            &primary_body[..crate::multiline::utf8_floor_boundary_pub(primary_body, 32_768)]
+            &primary_body[..utf8_floor_boundary(primary_body, 32_768)]
         };
         let mut toks_buf = [core::mem::MaybeUninit::<TokPiece>::uninit(); MAX_TOKENS];
-        let (toks, exact_hash, _has_vars) = tokenize_and_hash(severity, body_c, &mut toks_buf);
-        let n_toks = toks.len();
-
-        let sig_slot_idx = ((exact_hash ^ (exact_hash >> 32)) as usize) & 63;
-        let sig_slot = self.sig_cache[sig_slot_idx];
-        let found_idx = if sig_slot.1 != u32::MAX && sig_slot.0 == exact_hash {
-            Some(sig_slot.1 as usize)
-        } else {
-            self.exact_map.get(&exact_hash).copied().inspect(|&idx| {
-                self.sig_cache[sig_slot_idx] = (exact_hash, idx as u32);
-            })
-        };
-
-        if let Some(idx) = found_idx {
-            let cl = &mut self.clusters[idx];
-            cl.count += 1;
-            if start_line < cl.first_line {
-                cl.first_line = start_line;
-            }
-            if start_line > cl.last_line {
-                cl.last_line = start_line;
-            }
-            if let Some(ts) = ts_ms {
-                cl.record_ts(ts);
-            }
-            let byte_cap =
-                if severity.is_error_or_fatal() { MAX_STATE_BYTES } else { SOFT_STATE_BYTES };
-            if cl.sample_multiline.is_none()
-                && let Some(ft) = full_text.take()
-                && self.retained_bytes + ft.len() <= byte_cap
-            {
-                self.retained_bytes += ft.len();
-                cl.sample_multiline = Some(ft);
-                cl.is_multiline = true;
+        let (toks, exact_hash) = tokenize_and_hash(severity, body_c, &mut toks_buf);
+        let (sig_slot_idx, sig_slot) = self.sig_get(exact_hash);
+        if sig_slot.1 != 0 && sig_slot.0 == exact_hash {
+            let cl = &mut self.clusters[(sig_slot.1 - 1) as usize];
+            cl.touch(1, start_line, start_line, ts_ms);
+            if full_text.is_some() {
+                let cap = if is_err { MAX_STATE_BYTES } else { SOFT_STATE_BYTES };
+                attach_sample_multiline(cl, full_text.take(), &mut self.retained_bytes, cap);
             }
             return;
         }
+        self.ingest_cluster_miss(
+            (start_line, ts_ms, severity),
+            (primary_body, body_c, toks),
+            (exact_hash, sig_slot_idx),
+            full_text,
+            is_multiline,
+        );
+    }
 
-        // Cold path (< 0.01% of lines): Drain bucket similarity lookup or new cluster creation
-        let anchor_h = anchor_piece_hash(body_c, toks);
-        let bkey = (severity as u8, n_toks as u8, anchor_h);
+    #[cold]
+    fn record_first_failure(
+        &mut self,
+        line_no: u64,
+        ts_ms: Option<i64>,
+        severity: Severity,
+        primary_body: &str,
+        full_text: Option<String>,
+    ) {
+        let summary = clamp_sample_body(primary_body);
+        self.retained_bytes += summary.len() + full_text.as_ref().map_or(0, String::len) + 64;
+        self.first_failure = Some(FirstFailureRecord {
+            line_no,
+            ts_ms,
+            severity,
+            summary,
+            full_text,
+            preceding_healthy_events: self.healthy_before_failure,
+        });
+    }
+
+    #[cold]
+    fn ingest_cluster_miss(
+        &mut self,
+        (start_line, ts_ms, severity): (u64, Option<i64>, Severity),
+        (primary_body, body_c, toks): (&str, &str, &[TokPiece]),
+        (exact_hash, sig_slot_idx): (u64, usize),
+        mut full_text: Option<String>,
+        is_multiline: bool,
+    ) {
+        let is_err = severity.is_error_or_fatal();
+        let byte_cap = if is_err { MAX_STATE_BYTES } else { SOFT_STATE_BYTES };
+        if let Some(&idx) = self.exact_map.get(&exact_hash) {
+            self.sig_put(sig_slot_idx, exact_hash, idx);
+            let cl = &mut self.clusters[idx];
+            cl.touch(1, start_line, start_line, ts_ms);
+            attach_sample_multiline(cl, full_text.take(), &mut self.retained_bytes, byte_cap);
+            return;
+        }
+
+        let n_toks = toks.len();
+        let bkey = (severity as u8, n_toks as u8, anchor_piece_hash(body_c, toks));
         if let Some(cand_indices) = self.buckets.get(&bkey) {
             let mut best_match: Option<(usize, usize)> = None;
             for &cidx in cand_indices.iter().take(MAX_BUCKET_PROBES) {
@@ -616,41 +588,19 @@ impl DrainState {
             }
             if let Some((cidx, _)) = best_match {
                 let cl = &mut self.clusters[cidx];
-                for i in 0..n_toks {
-                    if !toks[i].eq_str(body_c, &cl.tokens[i]) {
-                        cl.tokens[i] = "<*>".to_string();
-                        cl.is_var[i] = true;
-                    }
-                }
-                cl.sig_hash = compute_cluster_sig_hash(cl.severity, &cl.tokens);
-                cl.count += 1;
-                cl.first_line = cl.first_line.min(start_line);
-                cl.last_line = cl.last_line.max(start_line);
-                if let Some(ts) = ts_ms {
-                    cl.record_ts(ts);
-                }
-                let byte_cap =
-                    if severity.is_error_or_fatal() { MAX_STATE_BYTES } else { SOFT_STATE_BYTES };
-                if cl.sample_multiline.is_none()
-                    && let Some(ft) = full_text.take()
-                    && self.retained_bytes + ft.len() <= byte_cap
-                {
-                    self.retained_bytes += ft.len();
-                    cl.sample_multiline = Some(ft);
-                    cl.is_multiline = true;
-                }
+                let new_sig = cl.generalize(|i, s| toks[i].eq_str(body_c, s));
+                cl.touch(1, start_line, start_line, ts_ms);
+                attach_sample_multiline(cl, full_text.take(), &mut self.retained_bytes, byte_cap);
                 if self.exact_map.len() < MAX_EXACT_MAP {
                     self.exact_map.insert(exact_hash, cidx);
-                    self.sig_cache[sig_slot_idx] = (exact_hash, cidx as u32);
+                    self.sig_put(sig_slot_idx, exact_hash, cidx);
                 }
-                self.exact_map.insert(cl.sig_hash, cidx);
+                self.exact_map.insert(new_sig, cidx);
                 return;
             }
         }
 
-        let is_err = severity.is_error_or_fatal();
         let cap = if is_err { MAX_HARD_CLUSTERS } else { MAX_CLUSTERS };
-        let byte_cap = if is_err { MAX_STATE_BYTES } else { SOFT_STATE_BYTES };
         if self.clusters.len() >= cap || self.retained_bytes >= byte_cap {
             self.overflow_events += 1;
             return;
@@ -664,9 +614,8 @@ impl DrainState {
         let sample_multiline = full_text.filter(|ft| {
             self.retained_bytes + tok_bytes + sample_body.len() + ft.len() + 192 <= byte_cap
         });
-        let added_bytes =
+        self.retained_bytes +=
             tok_bytes + sample_body.len() + sample_multiline.as_ref().map_or(0, String::len) + 192;
-        self.retained_bytes += added_bytes;
         let mut cluster = TemplateCluster {
             sig_hash,
             severity,
@@ -675,14 +624,10 @@ impl DrainState {
             count: 1,
             first_line: start_line,
             last_line: start_line,
-            first_ts_ms: None,
-            last_ts_ms: None,
             sample_body,
             sample_multiline,
             is_multiline,
-            time_slots: [0; 16],
-            slot_min_ms: 0,
-            slot_span_ms: 0,
+            ..Default::default()
         };
         if let Some(ts) = ts_ms {
             cluster.record_ts(ts);
@@ -691,15 +636,12 @@ impl DrainState {
         self.clusters.push(cluster);
         self.exact_map.insert(exact_hash, new_idx);
         self.exact_map.insert(sig_hash, new_idx);
-        self.sig_cache[sig_slot_idx] = (exact_hash, new_idx as u32);
-        let bucket_vec = self.buckets.entry(bkey).or_default();
-        if bucket_vec.len() < MAX_BUCKET_PROBES * 2 {
-            bucket_vec.push(new_idx);
-        }
+        self.sig_put(sig_slot_idx, exact_hash, new_idx);
+        self.push_bucket(bkey, new_idx);
     }
 
     pub fn merge_ordered(&mut self, other: DrainState) {
-        self.sig_cache = [(0, u32::MAX); 64];
+        self.sig_cache = Default::default();
         if self.first_failure.is_none() {
             if let Some(mut ff) = other.first_failure {
                 ff.preceding_healthy_events += self.healthy_before_failure;
@@ -725,86 +667,64 @@ impl DrainState {
             let is_err = oc.severity.is_error_or_fatal();
             let merge_byte_cap = if is_err { MERGE_HARD_BYTES } else { MERGE_SOFT_BYTES };
             if let Some(&idx) = self.exact_map.get(&oc.sig_hash) {
-                if self.clusters[idx].sample_multiline.is_none()
-                    && let Some(ref ft) = oc.sample_multiline
-                {
-                    if self.retained_bytes + ft.len() <= merge_byte_cap {
-                        self.retained_bytes += ft.len();
-                    } else {
-                        oc.sample_multiline = None;
-                    }
-                }
+                let sample = oc.sample_multiline.take();
                 Self::merge_cluster_into(&mut self.clusters[idx], oc);
+                attach_sample_multiline(
+                    &mut self.clusters[idx],
+                    sample,
+                    &mut self.retained_bytes,
+                    merge_byte_cap,
+                );
                 continue;
             }
             let n_toks = oc.tokens.len();
-            let anchor_h = anchor_string_hash(&oc.tokens, &oc.is_var);
-            let bkey = (oc.severity as u8, n_toks as u8, anchor_h);
-            let mut matched_idx = None;
-            if let Some(cands) = self.buckets.get(&bkey) {
-                for &cidx in cands.iter().take(MAX_BUCKET_PROBES) {
+            let bkey =
+                (oc.severity as u8, n_toks as u8, anchor_string_hash(&oc.tokens, &oc.is_var));
+            let matched_idx = self.buckets.get(&bkey).and_then(|cands| {
+                cands.iter().take(MAX_BUCKET_PROBES).copied().find(|&cidx| {
                     let cl = &self.clusters[cidx];
                     if cl.tokens.len() != n_toks {
-                        continue;
+                        return false;
                     }
-                    let mut sim_static = 0usize;
-                    let mut tot_static = 0usize;
+                    let (mut sim_s, mut tot_s) = (0usize, 0usize);
                     for i in 0..n_toks {
                         if !cl.is_var[i] || !oc.is_var[i] {
-                            tot_static += 1;
-                            if !cl.is_var[i] && !oc.is_var[i] && cl.tokens[i] == oc.tokens[i] {
-                                sim_static += 1;
-                            }
+                            tot_s += 1;
+                            sim_s += usize::from(
+                                !cl.is_var[i] && !oc.is_var[i] && cl.tokens[i] == oc.tokens[i],
+                            );
                         }
                     }
-                    if template_similarity_matches(n_toks, sim_static, tot_static) {
-                        matched_idx = Some(cidx);
-                        break;
-                    }
-                }
-            }
+                    template_similarity_matches(n_toks, sim_s, tot_s)
+                })
+            });
             let cap = if is_err { MAX_HARD_CLUSTERS } else { MAX_CLUSTERS };
             if let Some(cidx) = matched_idx {
-                let old_sig = oc.sig_hash;
-                if self.clusters[cidx].sample_multiline.is_none()
-                    && let Some(ref ft) = oc.sample_multiline
-                {
-                    if self.retained_bytes + ft.len() <= merge_byte_cap {
-                        self.retained_bytes += ft.len();
-                    } else {
-                        oc.sample_multiline = None;
-                    }
-                }
+                let (old_sig, sample) = (oc.sig_hash, oc.sample_multiline.take());
                 let cl = &mut self.clusters[cidx];
-                for i in 0..n_toks {
-                    if cl.tokens[i] != oc.tokens[i] {
-                        cl.tokens[i] = "<*>".to_string();
-                        cl.is_var[i] = true;
-                    }
-                }
-                cl.sig_hash = compute_cluster_sig_hash(cl.severity, &cl.tokens);
-                let new_sig = cl.sig_hash;
+                let new_sig = cl.generalize(|i, s| s == oc.tokens[i]);
                 Self::merge_cluster_into(cl, oc);
+                attach_sample_multiline(
+                    &mut self.clusters[cidx],
+                    sample,
+                    &mut self.retained_bytes,
+                    merge_byte_cap,
+                );
                 if self.exact_map.len() < MAX_EXACT_MAP {
                     self.exact_map.insert(old_sig, cidx);
                 }
                 self.exact_map.insert(new_sig, cidx);
             } else if self.clusters.len() < cap && self.retained_bytes < merge_byte_cap {
-                let fp = cluster_byte_footprint(&oc);
-                if self.retained_bytes + fp > merge_byte_cap {
+                if self.retained_bytes + cluster_byte_footprint(&oc) > merge_byte_cap {
                     oc.sample_multiline = None;
                 }
-                let fp2 = cluster_byte_footprint(&oc);
-                if self.retained_bytes + fp2 <= merge_byte_cap {
-                    self.retained_bytes += fp2;
-                    let sig = oc.sig_hash;
-                    let idx = self.clusters.len();
+                let fp = cluster_byte_footprint(&oc);
+                if self.retained_bytes + fp <= merge_byte_cap {
+                    self.retained_bytes += fp;
+                    let (sig, idx) = (oc.sig_hash, self.clusters.len());
                     self.clusters.push(oc);
                     self.exact_map.insert(sig, idx);
-                    let bvec = self.buckets.entry(bkey).or_default();
-                    if bvec.len() < MAX_BUCKET_PROBES * 2 {
-                        bvec.push(idx);
-                    }
+                    self.push_bucket(bkey, idx);
                 } else {
                     self.overflow_events += oc.count;
                 }
@@ -830,76 +750,31 @@ impl DrainState {
         }
         if src.slot_span_ms > 0 {
             if dst.slot_span_ms == 0 {
-                dst.slot_min_ms = src.slot_min_ms;
-                dst.slot_span_ms = src.slot_span_ms;
-                dst.time_slots = src.time_slots;
+                (dst.slot_min_ms, dst.slot_span_ms, dst.time_slots) =
+                    (src.slot_min_ms, src.slot_span_ms, src.time_slots);
             } else {
                 let new_min = dst.slot_min_ms.min(src.slot_min_ms);
                 let new_max = (dst.slot_min_ms + dst.slot_span_ms * 16)
                     .max(src.slot_min_ms + src.slot_span_ms * 16);
                 dst.rescale_slots(new_min, new_max);
-                for i in 0..16 {
-                    if src.time_slots[i] == 0 {
-                        continue;
-                    }
-                    let mid =
-                        src.slot_min_ms + (i as i64) * src.slot_span_ms + src.slot_span_ms / 2;
-                    let idx = (((mid - dst.slot_min_ms) / dst.slot_span_ms).clamp(0, 15)) as usize;
-                    dst.time_slots[idx] += src.time_slots[i];
-                }
+                dst.absorb_slots(src.slot_min_ms, src.slot_span_ms, &src.time_slots);
             }
-        }
-    }
-
-    pub fn rebuild_indexes(&mut self) {
-        self.exact_map.clear();
-        self.buckets.clear();
-        self.sig_cache = [(0, u32::MAX); 64];
-        for (idx, cl) in self.clusters.iter().enumerate() {
-            self.exact_map.insert(cl.sig_hash, idx);
-            let bkey = (
-                cl.severity as u8,
-                cl.tokens.len().min(255) as u8,
-                anchor_string_hash(&cl.tokens, &cl.is_var),
-            );
-            self.buckets.entry(bkey).or_default().push(idx);
         }
     }
 }
 
-const PH_STRS: [&str; 13] = [
-    "", "<UUID>", "<IP>", "<HEX>", "<NUM>", "<DUR>", "<SIZE>", "<PCT>", "#<NUM>", "<PATH>",
-    "<URL>", "<EMPTY>", "<TS>",
-];
-
-const PH_HASHES: [u64; 13] = [
-    rapid_hash64(b""),
-    rapid_hash64(b"<UUID>"),
-    rapid_hash64(b"<IP>"),
-    rapid_hash64(b"<HEX>"),
-    rapid_hash64(b"<NUM>"),
-    rapid_hash64(b"<DUR>"),
-    rapid_hash64(b"<SIZE>"),
-    rapid_hash64(b"<PCT>"),
-    rapid_hash64(b"#<NUM>"),
-    rapid_hash64(b"<PATH>"),
-    rapid_hash64(b"<URL>"),
-    rapid_hash64(b"<EMPTY>"),
-    rapid_hash64(b"<TS>"),
-];
-
-const PH_UUID: u8 = 1;
-const PH_IP: u8 = 2;
-const PH_HEX: u8 = 3;
-const PH_NUM: u8 = 4;
-const PH_DUR: u8 = 5;
-const PH_SIZE: u8 = 6;
-const PH_PCT: u8 = 7;
-const PH_HASH_NUM: u8 = 8;
-const PH_PATH: u8 = 9;
-const PH_URL: u8 = 10;
-const PH_EMPTY: u8 = 11;
-const PH_TS: u8 = 12;
+macro_rules! define_placeholders {
+    ($($idx:literal => $name:ident : $lit:literal),* $(,)?) => {
+        const PH_STRS: [&str; 13] = ["", $($lit),*];
+        const PH_HASHES: [u64; 13] = [rapid_hash64(b""), $(rapid_hash64($lit.as_bytes())),*];
+        $(const $name: u8 = $idx;)*
+    };
+}
+define_placeholders! {
+    1 => PH_UUID: "<UUID>", 2 => PH_IP: "<IP>", 3 => PH_HEX: "<HEX>", 4 => PH_NUM: "<NUM>",
+    5 => PH_DUR: "<DUR>", 6 => PH_SIZE: "<SIZE>", 7 => PH_PCT: "<PCT>", 8 => PH_HASH_NUM: "#<NUM>",
+    9 => PH_PATH: "<PATH>", 10 => PH_URL: "<URL>", 11 => PH_EMPTY: "<EMPTY>", 12 => PH_TS: "<TS>",
+}
 
 /// Compact 10-byte zero-heap `Copy` token slice descriptor (`head + PH_STRS[ph_id] + suffix`).
 #[derive(Clone, Copy)]
@@ -916,28 +791,32 @@ impl TokPiece {
     const fn static_tok(t_start: u16, t_end: u16) -> Self {
         Self { t_start, head_end: t_end, suf_start: t_end, t_end, ph_id: 0 }
     }
-
     #[inline(always)]
     const fn var_tok(t_start: u16, head_end: u16, ph_id: u8, suf_start: u16, t_end: u16) -> Self {
         Self { t_start, head_end, suf_start, t_end, ph_id }
     }
-
     #[inline(always)]
     fn is_var(&self) -> bool {
         self.ph_id != 0
     }
-
+    #[inline(always)]
+    fn parts<'a>(&self, b: &'a [u8]) -> (&'a [u8], &'static str, &'a [u8]) {
+        (
+            &b[self.t_start as usize..self.head_end as usize],
+            PH_STRS[self.ph_id as usize],
+            &b[self.suf_start as usize..self.t_end as usize],
+        )
+    }
     #[inline(always)]
     fn hash64(&self, body: &[u8]) -> u64 {
         if self.ph_id == 0 {
-            return fast_token_bytes_hash(&body[self.t_start as usize..self.head_end as usize]);
+            return rapid_hash64(&body[self.t_start as usize..self.head_end as usize]);
         }
         if self.t_start == self.head_end && self.suf_start == self.t_end {
             return PH_HASHES[self.ph_id as usize];
         }
-        let p0 = &body[self.t_start as usize..self.head_end as usize];
-        let p1 = PH_STRS[self.ph_id as usize].as_bytes();
-        let p2 = &body[self.suf_start as usize..self.t_end as usize];
+        let (p0, ph, p2) = self.parts(body);
+        let p1 = ph.as_bytes();
         let total = p0.len() + p1.len() + p2.len();
         if total <= 64 {
             let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 64];
@@ -946,52 +825,36 @@ impl TokPiece {
                 core::ptr::copy_nonoverlapping(p0.as_ptr(), dst, p0.len());
                 core::ptr::copy_nonoverlapping(p1.as_ptr(), dst.add(p0.len()), p1.len());
                 core::ptr::copy_nonoverlapping(p2.as_ptr(), dst.add(p0.len() + p1.len()), p2.len());
-                return fast_token_bytes_hash(core::slice::from_raw_parts(dst, total));
+                return rapid_hash64(core::slice::from_raw_parts(dst, total));
             }
         }
-        let mut assembled = Vec::with_capacity(total);
-        assembled.extend_from_slice(p0);
-        assembled.extend_from_slice(p1);
-        assembled.extend_from_slice(p2);
-        fast_token_bytes_hash(&assembled)
+        rapid_hash64(&[p0, p1, p2].concat())
     }
 
     fn eq_str(&self, body: &str, other: &str) -> bool {
-        let b = body.as_bytes();
         if self.ph_id == 0 {
-            return &b[self.t_start as usize..self.head_end as usize] == other.as_bytes();
+            return &body.as_bytes()[self.t_start as usize..self.head_end as usize]
+                == other.as_bytes();
         }
-        let p0 = &b[self.t_start as usize..self.head_end as usize];
-        let p1 = PH_STRS[self.ph_id as usize].as_bytes();
-        let p2 = &b[self.suf_start as usize..self.t_end as usize];
-        let total = p0.len() + p1.len() + p2.len();
-        if other.len() != total {
-            return false;
-        }
-        let ob = other.as_bytes();
-        &ob[..p0.len()] == p0
+        let (p0, ph, p2) = self.parts(body.as_bytes());
+        let (p1, ob) = (ph.as_bytes(), other.as_bytes());
+        ob.len() == p0.len() + p1.len() + p2.len()
+            && ob.starts_with(p0)
             && &ob[p0.len()..p0.len() + p1.len()] == p1
-            && &ob[p0.len() + p1.len()..] == p2
+            && ob.ends_with(p2)
     }
 
     fn into_string(self, body: &str) -> String {
         if self.ph_id == 0 {
             return body[self.t_start as usize..self.head_end as usize].to_string();
         }
-        let h = &body[self.t_start as usize..self.head_end as usize];
-        let ph = PH_STRS[self.ph_id as usize];
-        let suf = &body[self.suf_start as usize..self.t_end as usize];
-        let mut s = String::with_capacity(h.len() + ph.len() + suf.len());
-        s.push_str(h);
-        s.push_str(ph);
-        s.push_str(suf);
-        s
+        let (h, ph, suf) = (
+            &body[self.t_start as usize..self.head_end as usize],
+            PH_STRS[self.ph_id as usize],
+            &body[self.suf_start as usize..self.t_end as usize],
+        );
+        [h, ph, suf].concat()
     }
-}
-
-#[inline(always)]
-fn fast_token_bytes_hash(b: &[u8]) -> u64 {
-    rapid_hash64(b)
 }
 
 #[inline]
@@ -999,14 +862,10 @@ fn tokenize_and_hash<'b>(
     sev: Severity,
     body: &str,
     out: &'b mut [core::mem::MaybeUninit<TokPiece>; MAX_TOKENS],
-) -> (&'b [TokPiece], u64, bool) {
-    let mut n = 0usize;
+) -> (&'b [TokPiece], u64) {
     let bytes = body.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
+    let (len, mut i, mut n, is_json) = (bytes.len(), 0usize, 0usize, bytes.first() == Some(&b'{'));
     let mut h = (sev as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut has_vars = false;
-    let is_json = bytes.first() == Some(&b'{');
     while i < len && n < MAX_TOKENS {
         while i < len && (bytes[i].is_ascii_whitespace() || (is_json && bytes[i] == b',')) {
             i += 1;
@@ -1014,16 +873,14 @@ fn tokenize_and_hash<'b>(
         if i >= len {
             break;
         }
-        let start = i;
-        let b0 = bytes[i];
+        let (start, b0) = (i, bytes[i]);
         let mut non_alpha = !b0.is_ascii_alphabetic();
-        let mut in_q = b0 == b'"';
-        let mut esc = false;
         let mut first_eq = if b0 == b'=' || (is_json && b0 == b':') { 0u16 } else { u16::MAX };
         i += 1;
-        while i < len {
-            let b = bytes[i];
-            if is_json {
+        if is_json {
+            let (mut in_q, mut esc) = (b0 == b'"', false);
+            while i < len {
+                let b = bytes[i];
                 if esc {
                     esc = false;
                 } else if b == b'\\' && in_q {
@@ -1033,34 +890,55 @@ fn tokenize_and_hash<'b>(
                 } else if !in_q && (b.is_ascii_whitespace() || b == b',') {
                     break;
                 }
-            } else if b.is_ascii_whitespace() {
-                break;
+                non_alpha |= !b.is_ascii_alphabetic();
+                if (b == b'=' || (!in_q && b == b':')) && first_eq == u16::MAX {
+                    first_eq = (i - start) as u16;
+                }
+                i += 1;
             }
-            non_alpha |= !b.is_ascii_alphabetic();
-            if (b == b'=' || (is_json && !in_q && b == b':')) && first_eq == u16::MAX {
-                first_eq = (i - start) as u16;
+        } else {
+            while i < len {
+                let b = bytes[i];
+                if b.is_ascii_whitespace() {
+                    break;
+                }
+                non_alpha |= !b.is_ascii_alphabetic();
+                if b == b'=' && first_eq == u16::MAX {
+                    first_eq = (i - start) as u16;
+                }
+                i += 1;
             }
-            i += 1;
         }
         let piece = if !non_alpha {
             TokPiece::static_tok(start as u16, i as u16)
         } else {
             classify_token_piece_with_eq(bytes, start, i, first_eq)
         };
-        has_vars |= piece.ph_id != 0;
         h = (h ^ piece.hash64(bytes)).wrapping_mul(0x9e37_79b1_85eb_ca87);
         out[n].write(piece);
         n += 1;
     }
     if n == 0 {
-        let empty_p = TokPiece::var_tok(0, 0, PH_EMPTY, 0, 0);
+        out[0].write(TokPiece::var_tok(0, 0, PH_EMPTY, 0, 0));
         h = (h ^ PH_HASHES[PH_EMPTY as usize]).wrapping_mul(0x9e37_79b1_85eb_ca87);
-        out[0].write(empty_p);
         n = 1;
-        has_vars = true;
     }
-    let init_slice = unsafe { core::slice::from_raw_parts(out.as_ptr() as *const TokPiece, n) };
-    (init_slice, mix64(h ^ (n as u64)), has_vars)
+    (
+        unsafe { core::slice::from_raw_parts(out.as_ptr() as *const TokPiece, n) },
+        mix64(h ^ (n as u64)),
+    )
+}
+
+#[inline]
+fn trailing_id_sep(s: &[u8]) -> Option<usize> {
+    if !s.last().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut k = s.len() - 1;
+    while k > 0 && s[k].is_ascii_digit() {
+        k -= 1;
+    }
+    (k > 0 && matches!(s[k], b'-' | b'_' | b'#')).then_some(k)
 }
 
 #[inline]
@@ -1071,8 +949,7 @@ fn classify_token_piece_with_eq(
     first_eq_rel: u16,
 ) -> TokPiece {
     let bytes = &body[tok_start..tok_end];
-    let ts = tok_start as u16;
-    let te = tok_end as u16;
+    let (ts, te) = (tok_start as u16, tok_end as u16);
     let mut l = 0usize;
     while l < bytes.len() && matches!(bytes[l], b'[' | b'(' | b'"' | b'\'' | b'{') {
         l += 1;
@@ -1086,20 +963,17 @@ fn classify_token_piece_with_eq(
         return TokPiece::static_tok(ts, te);
     }
     let suf_s = (tok_start + r) as u16;
-
-    // `key=value` (`batch=1001`, `latency=14ms`, `id="deadbeef01"`) — zero `memchr` calls!
-    let first_eq_usize = first_eq_rel as usize;
+    let feq = first_eq_rel as usize;
     if first_eq_rel != u16::MAX
-        && first_eq_usize > l
-        && first_eq_usize < r
-        && (first_eq_usize - l) <= 28
-        && core[..first_eq_usize - l]
+        && feq > l
+        && feq < r
+        && (feq - l) <= 28
+        && core[..feq - l]
             .iter()
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'"'))
     {
-        let eq = first_eq_usize - l;
-        let mut v_l = eq + 1;
-        let mut v_r = core.len();
+        let eq = feq - l;
+        let (mut v_l, mut v_r) = (eq + 1, core.len());
         while v_l < v_r && core[v_l] == b'"' {
             v_l += 1;
         }
@@ -1110,63 +984,31 @@ fn classify_token_piece_with_eq(
         if let Some(ph_id) = classify_dynamic_atom(val) {
             return TokPiece::var_tok(ts, (tok_start + l + eq + 1) as u16, ph_id, suf_s, te);
         }
-        if val.last().is_some_and(u8::is_ascii_digit) {
-            let mut k = val.len() - 1;
-            while k > 0 && val[k].is_ascii_digit() {
-                k -= 1;
-            }
-            if k > 0 && matches!(val[k], b'-' | b'_' | b'#') {
-                return TokPiece::var_tok(
-                    ts,
-                    (tok_start + l + v_l + k + 1) as u16,
-                    PH_NUM,
-                    (tok_start + l + v_r) as u16,
-                    te,
-                );
-            }
+        if let Some(k) = trailing_id_sep(val) {
+            return TokPiece::var_tok(
+                ts,
+                (tok_start + l + v_l + k + 1) as u16,
+                PH_NUM,
+                (tok_start + l + v_r) as u16,
+                te,
+            );
         }
     }
-
     if let Some(ph_id) = classify_dynamic_atom(core) {
         return TokPiece::var_tok(ts, (tok_start + l) as u16, ph_id, suf_s, te);
     }
-
-    // `worker-19` / `req_98123` / `task#42`
-    if core.last().is_some_and(u8::is_ascii_digit) {
-        let mut k = core.len() - 1;
-        while k > 0 && core[k].is_ascii_digit() {
-            k -= 1;
-        }
-        if k > 0 && matches!(core[k], b'-' | b'_' | b'#') {
-            return TokPiece::var_tok(ts, (tok_start + l + k + 1) as u16, PH_NUM, suf_s, te);
-        }
+    if let Some(k) = trailing_id_sep(core) {
+        return TokPiece::var_tok(ts, (tok_start + l + k + 1) as u16, PH_NUM, suf_s, te);
     }
-
     TokPiece::static_tok(ts, te)
 }
 
 #[inline]
 fn classify_dynamic_atom(b: &[u8]) -> Option<u8> {
-    if b.is_empty() {
-        return None;
-    }
-
-    let b0 = b[0];
+    let &b0 = b.first()?;
     if b0.is_ascii_digit() || matches!(b0, b'+' | b'-') {
-        // Ultra-fast short integer path (`200`, `42`, `100042` — 1..=6 digits)
         if b0.is_ascii_digit() && b.len() <= 6 && b.iter().all(u8::is_ascii_digit) {
             return Some(PH_NUM);
-        }
-        if b.len() == 36
-            && b[8] == b'-'
-            && b[13] == b'-'
-            && b[18] == b'-'
-            && b[23] == b'-'
-            && b.iter()
-                .enumerate()
-                .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
-        {
-            return Some(PH_UUID);
         }
         if b0.is_ascii_digit()
             && (10..=35).contains(&b.len())
@@ -1191,51 +1033,21 @@ fn classify_dynamic_atom(b: &[u8]) -> Option<u8> {
         {
             return Some(PH_HEX);
         }
-        let num_prefix = count_numeric_prefix(b);
-        if num_prefix > 0 {
-            if num_prefix == b.len() {
+        let np = count_numeric_prefix(b);
+        if np > 0 {
+            if np == b.len() {
                 return Some(PH_NUM);
             }
-            let unit = &b[num_prefix..];
-            if matches!(
-                unit,
-                b"ns"
-                    | b"us"
-                    | b"\xc2\xb5s"
-                    | b"ms"
-                    | b"s"
-                    | b"sec"
-                    | b"secs"
-                    | b"m"
-                    | b"min"
-                    | b"mins"
-                    | b"h"
-                    | b"hr"
-            ) {
-                return Some(PH_DUR);
-            }
-            if matches!(
-                unit,
-                b"B" | b"KB"
-                    | b"KiB"
-                    | b"MB"
-                    | b"MiB"
-                    | b"GB"
-                    | b"GiB"
-                    | b"TB"
-                    | b"TiB"
-                    | b"kb"
-                    | b"mb"
-                    | b"gb"
-            ) {
-                return Some(PH_SIZE);
-            }
-            if unit == b"%" {
-                return Some(PH_PCT);
+            match &b[np..] {
+                b"ns" | b"us" | b"\xc2\xb5s" | b"ms" | b"s" | b"sec" | b"secs" | b"m" | b"min"
+                | b"mins" | b"h" | b"hr" => return Some(PH_DUR),
+                b"B" | b"KB" | b"KiB" | b"MB" | b"MiB" | b"GB" | b"GiB" | b"TB" | b"TiB"
+                | b"kb" | b"mb" | b"gb" => return Some(PH_SIZE),
+                b"%" => return Some(PH_PCT),
+                _ => {}
             }
         }
     }
-
     if b.len() == 36
         && b[8] == b'-'
         && b[13] == b'-'
@@ -1247,7 +1059,6 @@ fn classify_dynamic_atom(b: &[u8]) -> Option<u8> {
     {
         return Some(PH_UUID);
     }
-
     if b.len() >= 8
         && b.iter().all(u8::is_ascii_hexdigit)
         && b.iter().any(u8::is_ascii_digit)
@@ -1255,37 +1066,30 @@ fn classify_dynamic_atom(b: &[u8]) -> Option<u8> {
     {
         return Some(PH_HEX);
     }
-
     if b0 == b'#' && b.len() >= 2 && b[1..].iter().all(u8::is_ascii_digit) {
         return Some(PH_HASH_NUM);
     }
-
     if (b0 == b'/' && b.len() >= 4 && memchr::memchr(b'/', &b[1..]).is_some())
-        || (b.len() >= 4 && b[1] == b':' && b[2] == b'\\')
+        || (b.len() >= 4
+            && b0.is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
     {
         return Some(PH_PATH);
     }
-
     if matches!(b0, b'h' | b'w' | b'p' | b'r')
-        && (b.starts_with(b"http://")
-            || b.starts_with(b"https://")
-            || b.starts_with(b"ws://")
-            || b.starts_with(b"wss://")
-            || b.starts_with(b"postgres://")
-            || b.starts_with(b"redis://"))
+        && [b"http://".as_slice(), b"https://", b"ws://", b"wss://", b"postgres://", b"redis://"]
+            .iter()
+            .any(|p| b.starts_with(p))
     {
         return Some(PH_URL);
     }
-
     None
 }
 
 #[inline]
 fn count_numeric_prefix(b: &[u8]) -> usize {
-    let mut i = 0usize;
-    if i < b.len() && matches!(b[i], b'+' | b'-') {
-        i += 1;
-    }
+    let mut i = usize::from(b.first().is_some_and(|c| matches!(c, b'+' | b'-')));
     let d0 = i;
     while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
         i += 1;
@@ -1307,17 +1111,14 @@ fn is_ipv4_like(b: &[u8]) -> bool {
     if b.len() < 7 {
         return false;
     }
-    let host_end = b.iter().position(|&c| matches!(c, b':' | b'/')).unwrap_or(b.len());
-    let host = &b[..host_end];
-    let mut dots = 0usize;
-    let mut seg_len = 0usize;
+    let host = &b[..b.iter().position(|&c| matches!(c, b':' | b'/')).unwrap_or(b.len())];
+    let (mut dots, mut seg_len) = (0usize, 0usize);
     for &c in host {
         if c == b'.' {
-            if seg_len == 0 || seg_len > 3 {
+            if !(1..=3).contains(&seg_len) {
                 return false;
             }
-            dots += 1;
-            seg_len = 0;
+            (dots, seg_len) = (dots + 1, 0);
         } else if c.is_ascii_digit() {
             seg_len += 1;
         } else {
@@ -1330,28 +1131,24 @@ fn is_ipv4_like(b: &[u8]) -> bool {
 pub fn compute_cluster_sig_hash(sev: Severity, tokens: &[String]) -> u64 {
     let mut h = (sev as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for t in tokens {
-        h = (h ^ fast_token_bytes_hash(t.as_bytes())).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        h = (h ^ rapid_hash64(t.as_bytes())).wrapping_mul(0x9e37_79b1_85eb_ca87);
     }
     mix64(h ^ (tokens.len() as u64))
 }
 
 fn anchor_piece_hash(body: &str, toks: &[TokPiece]) -> u32 {
     let b = body.as_bytes();
-    for t in toks {
-        if !t.is_var() {
-            return fast_token_bytes_hash(&b[t.t_start as usize..t.head_end as usize]) as u32;
-        }
-    }
-    0
+    toks.iter()
+        .find(|t| !t.is_var())
+        .map_or(0, |t| rapid_hash64(&b[t.t_start as usize..t.head_end as usize]) as u32)
 }
 
 fn anchor_string_hash(tokens: &[String], is_var: &[bool]) -> u32 {
-    for (t, &v) in tokens.iter().zip(is_var.iter()) {
-        if !v && t != "<*>" {
-            return fast_token_bytes_hash(t.as_bytes()) as u32;
-        }
-    }
-    0
+    tokens
+        .iter()
+        .zip(is_var)
+        .find(|(t, v)| !**v && *t != "<*>")
+        .map_or(0, |(t, _)| rapid_hash64(t.as_bytes()) as u32)
 }
 
 fn similarity_piece_counts(
@@ -1360,18 +1157,15 @@ fn similarity_piece_counts(
     cl_var: &[bool],
     ev_toks: &[TokPiece],
 ) -> (usize, usize) {
-    let mut same_static = 0usize;
-    let mut total_static = 0usize;
+    let (mut same, mut total) = (0usize, 0usize);
     for i in 0..cl_toks.len() {
         let ev_v = ev_toks[i].is_var();
         if !cl_var[i] || !ev_v {
-            total_static += 1;
-            if !cl_var[i] && !ev_v && ev_toks[i].eq_str(body, &cl_toks[i]) {
-                same_static += 1;
-            }
+            total += 1;
+            same += usize::from(!cl_var[i] && !ev_v && ev_toks[i].eq_str(body, &cl_toks[i]));
         }
     }
-    (same_static, total_static)
+    (same, total)
 }
 
 pub fn contains_ascii_nocase(hay: &[u8], needle: &[u8]) -> bool {
@@ -1381,15 +1175,13 @@ pub fn contains_ascii_nocase(hay: &[u8], needle: &[u8]) -> bool {
     if hay.len() < needle.len() {
         return false;
     }
-    let first_lo = needle[0].to_ascii_lowercase();
-    let first_hi = needle[0].to_ascii_uppercase();
-    let limit = hay.len() - needle.len() + 1;
-    let mut i = 0usize;
+    let (lo, hi) = (needle[0].to_ascii_lowercase(), needle[0].to_ascii_uppercase());
+    let (limit, mut i) = (hay.len() - needle.len() + 1, 0usize);
     while i < limit {
-        let rel = if first_lo == first_hi {
-            memchr::memchr(first_lo, &hay[i..limit])
+        let rel = if lo == hi {
+            memchr::memchr(lo, &hay[i..limit])
         } else {
-            memchr::memchr2(first_lo, first_hi, &hay[i..limit])
+            memchr::memchr2(lo, hi, &hay[i..limit])
         };
         let Some(r) = rel else { return false };
         let pos = i + r;

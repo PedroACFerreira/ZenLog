@@ -1,11 +1,10 @@
 //! Operational lifecycle & self-diagnostic tools:
-//! `--doctor`, `--verify <target>`, `--bench`, `--update`, and `--uninstall [--purge]`.
+//! `--doctor`, `--verify <target>`, `--bench`, and `--uninstall [--purge]`.
 
 use std::{
     fs,
     io::{self, Write},
     path::Path,
-    process::{Command, Stdio},
     time::Instant,
 };
 
@@ -13,11 +12,10 @@ use crate::{
     agents::{discover_agents, unwire_all_agents},
     around_diff::find_companion_bin,
     rank::build_flight_digest,
+    self_update::{autoupdate_config_path, doctor_autoupdate_summary, sweep_stale_update_dirs},
     simd::simd_tier_name,
-    stream::{MultiZstdReader, ScanFilter, scan_reader_streaming, scan_target_path},
-    sys::{
-        cache_root_dir, json_quote, open_regular_ro, peak_rss_kib, pread_full, sanitize_tty_str,
-    },
+    stream::{ScanFilter, open_decoded_reader, scan_reader_streaming, scan_target_path},
+    sys::{JsonOut, cache_root_dir, peak_rss_kib, sanitize_tty_str},
 };
 
 pub const REPO_SLUG: &str = "PedroACFerreira/ZenLog";
@@ -31,110 +29,93 @@ pub fn run_doctor(json: bool, out: &mut dyn Write) -> io::Result<()> {
     let agents = discover_agents();
     let wired_agents = agents.iter().filter(|a| a.skill_wired).count();
     let installed_agents = agents.iter().filter(|a| a.root_present).count();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let autoupdate = doctor_autoupdate_summary(&fs::canonicalize(&exe).unwrap_or(exe));
 
     if json {
-        writeln!(
-            out,
-            "{{\"tool\":\"zlog\",\"version\":{},\"simd\":{},\"cache_dir\":{},\"companions\":{{\"zpeek\":{},\"zrg\":{},\"zfd\":{}}},\"agents_installed\":{installed_agents},\"agents_wired\":{wired_agents}}}",
-            json_quote(env!("CARGO_PKG_VERSION")),
-            json_quote(simd),
-            json_quote(&cache_dir.as_ref().map_or_else(String::new, |p| p.display().to_string())),
-            zpeek.is_some(),
-            zrg.is_some(),
-            zfd.is_some(),
-        )
-    } else {
-        writeln!(out, "zlog {} --doctor", env!("CARGO_PKG_VERSION"))?;
-        writeln!(out, "  simd backend:    {simd}")?;
-        writeln!(
-            out,
-            "  cache root:      {}",
-            cache_dir.map_or_else(
-                || "unavailable".into(),
-                |p| sanitize_tty_str(&p.display().to_string(), true)
-            )
-        )?;
-        writeln!(
-            out,
-            "  companions:      zpeek={}  zrg={}  zfd={}",
-            zpeek.map_or_else(
-                || "missing".into(),
-                |p| sanitize_tty_str(&p.display().to_string(), true)
-            ),
-            zrg.map_or_else(
-                || "missing".into(),
-                |p| sanitize_tty_str(&p.display().to_string(), true)
-            ),
-            zfd.map_or_else(
-                || "missing".into(),
-                |p| sanitize_tty_str(&p.display().to_string(), true)
-            ),
-        )?;
-        writeln!(
-            out,
-            "  agent skills:    {wired_agents}/{installed_agents} installed agents wired"
-        )?;
-        Ok(())
+        let mut j = JsonOut::new();
+        j.obj(|o| {
+            o.str("tool", "zlog")
+                .str("repo", REPO_SLUG)
+                .str("version", env!("CARGO_PKG_VERSION"))
+                .str("simd", simd)
+                .str(
+                    "cache_dir",
+                    &cache_dir.as_ref().map_or_else(String::new, |p| p.display().to_string()),
+                )
+                .str("auto_update", &autoupdate)
+                .field_obj("companions", |c| {
+                    c.bool("zpeek", zpeek.is_some())
+                        .bool("zrg", zrg.is_some())
+                        .bool("zfd", zfd.is_some());
+                })
+                .num("agents_installed", installed_agents)
+                .num("agents_wired", wired_agents);
+        });
+        return j.finish_line(out);
     }
+
+    let fmt_opt = |p: Option<std::path::PathBuf>, fallback: &str| {
+        p.map_or_else(|| fallback.into(), |x| sanitize_tty_str(&x.display().to_string(), true))
+    };
+    writeln!(out, "zlog {} --doctor", env!("CARGO_PKG_VERSION"))?;
+    writeln!(out, "  simd backend:    {simd}")?;
+    writeln!(out, "  cache root:      {}", fmt_opt(cache_dir, "unavailable"))?;
+    writeln!(out, "  auto-update:     {}", sanitize_tty_str(&autoupdate, true))?;
+    writeln!(
+        out,
+        "  companions:      zpeek={}  zrg={}  zfd={}",
+        fmt_opt(zpeek, "missing"),
+        fmt_opt(zrg, "missing"),
+        fmt_opt(zfd, "missing"),
+    )?;
+    writeln!(out, "  agent skills:    {wired_agents}/{installed_agents} installed agents wired")
 }
 
-/// Differential self-check (`--verify [file]`): compares parallel `pread` + `ZLOGIDX1` cache
-/// against a pure single-threaded sequential stream to prove exact event & line parity.
-pub fn run_verify(target: Option<&Path>, json: bool, out: &mut dyn Write) -> io::Result<bool> {
-    if let Some(path) = target {
-        let par = scan_target_path(
-            path,
-            &ScanFilter { use_cache: false, max_threads: 8, ..Default::default() },
-        )
+fn scan_uncached(path: &Path, max_threads: usize) -> io::Result<crate::stream::ScanOutcome> {
+    scan_target_path(path, &ScanFilter { use_cache: false, max_threads, ..Default::default() })
         .map_err(|e| match e {
             Ok(n) => io::Error::new(io::ErrorKind::InvalidInput, format!("{n:?}")),
             Err(ioe) => ioe,
-        })?;
-        let (file, _) = open_regular_ro(path)?;
-        let mut head = [0u8; 4];
-        let n_head = pread_full(&file, &mut head, 0)?;
-        let mut seq_rdr: Box<dyn io::Read> = if n_head >= 2 && head[0..2] == [0x1f, 0x8b] {
-            Box::new(flate2::read::MultiGzDecoder::new(file))
-        } else if n_head >= 4
-            && (head == [0x28, 0xb5, 0x2f, 0xfd]
-                || (u32::from_le_bytes(head) & 0xFFFF_FFF0) == 0x184D_2A50)
-        {
-            Box::new(MultiZstdReader::new(io::BufReader::with_capacity(64 * 1024, file)))
-        } else {
-            Box::new(file)
-        };
-        let (seq, _) = scan_reader_streaming(&mut seq_rdr, 0, &ScanFilter::default());
+        })
+}
 
-        let ok = par.state.total_events == seq.total_events
-            && par.state.total_lines_in_events == seq.total_lines_in_events
-            && par.state.level_counts == seq.level_counts
-            && par.state.first_failure.as_ref().map(|x| (x.line_no, &x.summary))
-                == seq.first_failure.as_ref().map(|x| (x.line_no, &x.summary));
+/// Differential self-check (`--verify [file]`): compares parallel `pread` vs sequential ground truth.
+pub fn run_verify(target: Option<&Path>, json: bool, out: &mut dyn Write) -> io::Result<bool> {
+    if let Some(path) = target {
+        let par = scan_uncached(path, 8)?;
+        let mut seq_rdr = open_decoded_reader(path)?;
+        let (seq, _) = scan_reader_streaming(&mut seq_rdr, 0, &ScanFilter::default());
+        fn ff_key(s: &crate::drain::DrainState) -> Option<(u64, &str)> {
+            s.first_failure.as_ref().map(|x| (x.line_no, x.summary.as_str()))
+        }
+        let ok = (par.state.total_events, par.state.total_lines_in_events, par.state.level_counts)
+            == (seq.total_events, seq.total_lines_in_events, seq.level_counts)
+            && ff_key(&par.state) == ff_key(&seq);
         if json {
-            let ff_json = par
-                .state
-                .first_failure
-                .as_ref()
-                .map_or_else(|| "null".to_string(), |x| x.line_no.to_string());
-            writeln!(
-                out,
-                "{{\"verified\":{ok},\"parallel_events\":{},\"sequential_events\":{},\"first_failure_line\":{ff_json}}}",
-                par.state.total_events, seq.total_events,
-            )?;
+            let mut j = JsonOut::new();
+            j.obj(|o| {
+                o.bool("verified", ok)
+                    .num("parallel_events", par.state.total_events)
+                    .num("sequential_events", seq.total_events)
+                    .opt_num(
+                        "first_failure_line",
+                        par.state.first_failure.as_ref().map(|x| x.line_no),
+                    );
+            });
+            j.finish_line(out)?;
         } else {
+            let tag = if ok { "OK" } else { "MISMATCH" };
+            let disp = sanitize_tty_str(&path.display().to_string(), true);
             writeln!(
                 out,
-                "zlog --verify {}: {} (events: parallel={} vs sequential={})",
-                sanitize_tty_str(&path.display().to_string(), true),
-                if ok { "OK" } else { "MISMATCH" },
-                par.state.total_events,
-                seq.total_events,
+                "zlog --verify {disp}: {tag} (events: parallel={} vs sequential={})",
+                par.state.total_events, seq.total_events
             )?;
         }
         return Ok(ok);
     }
 
-    // Built-in synthetic multi-chunk differential self-test (in-memory, zero disk writes)
     let mut synthetic = Vec::with_capacity(600 * 1024);
     for i in 0..8_000u32 {
         let line = if i == 5_432 {
@@ -144,26 +125,26 @@ pub fn run_verify(target: Option<&Path>, json: bool, out: &mut dyn Write) -> io:
         };
         synthetic.extend_from_slice(line.as_bytes());
     }
-    let mut cur = io::Cursor::new(&synthetic);
-    let (st, _) = scan_reader_streaming(&mut cur, 0, &ScanFilter::default());
+    let (st, _) =
+        scan_reader_streaming(&mut io::Cursor::new(&synthetic), 0, &ScanFilter::default());
     let digest =
         build_flight_digest("selftest".into(), synthetic.len() as u64, &st, 36, "mem", None);
     let ok = st.total_events == 8_000
         && st.clusters.len() == 2
         && digest.first_failure.as_ref().is_some_and(|ff| ff.line_no == 5_433);
     if json {
+        let ffl = digest.first_failure.as_ref().map_or(0, |f| f.line_no);
         writeln!(
             out,
-            "{{\"verified\":{ok},\"events\":{},\"templates\":{},\"first_failure_line\":{}}}",
+            "{{\"verified\":{ok},\"events\":{},\"templates\":{},\"first_failure_line\":{ffl}}}",
             st.total_events,
-            st.clusters.len(),
-            digest.first_failure.as_ref().map_or(0, |f| f.line_no)
+            st.clusters.len()
         )?;
     } else {
+        let tag = if ok { "OK" } else { "FAILED" };
         writeln!(
             out,
-            "zlog --verify (built-in 8,000-event self-test): {} (2 templates, first_failure=L5433)",
-            if ok { "OK" } else { "FAILED" }
+            "zlog --verify (built-in 8,000-event self-test): {tag} (2 templates, first_failure=L5433)"
         )?;
     }
     Ok(ok)
@@ -171,199 +152,157 @@ pub fn run_verify(target: Option<&Path>, json: bool, out: &mut dyn Write) -> io:
 
 /// Built-in streaming throughput micro-benchmark (`--bench [target]`).
 pub fn run_bench(target: Option<&Path>, json: bool, out: &mut dyn Write) -> io::Result<()> {
+    let emit = |lbl: Option<&str>,
+                b: u64,
+                evs: u64,
+                tpls: usize,
+                secs: f64,
+                out: &mut dyn Write| {
+        let (mib, ms, rss_mib) =
+            (b as f64 / 1048576.0, secs * 1000.0, peak_rss_kib() as f64 / 1024.0);
+        let mib_s = mib / secs.max(1e-9);
+        if json {
+            let mut j = JsonOut::new();
+            j.obj(|o| {
+                match lbl {
+                    Some(t) => o.str("target", t).num("bytes", b),
+                    None => o.num("synthetic_bytes", b),
+                };
+                o.num("events", evs)
+                    .num("templates", tpls)
+                    .num("ms", format_args!("{ms:.2}"))
+                    .num("mib_per_sec", format_args!("{mib_s:.1}"))
+                    .num("peak_rss_mib", format_args!("{rss_mib:.2}"));
+            });
+            return j.finish_line(out);
+        }
+        match lbl {
+            Some(t) => writeln!(
+                out,
+                "zlog --bench {t}: {mib:.1} MiB in {ms:.2} ms ({mib_s:.0} MiB/s | {evs} events -> {tpls} templates | Peak RSS {rss_mib:.2} MiB)"
+            ),
+            None => writeln!(
+                out,
+                "zlog --bench (in-memory {mib:.1} MiB single-core): {ms:.2} ms ({mib_s:.0} MiB/s | {evs} events -> {tpls} template | Peak RSS {rss_mib:.2} MiB)"
+            ),
+        }
+    };
     if let Some(path) = target {
         let t0 = Instant::now();
-        let res = scan_target_path(
-            path,
-            &ScanFilter { use_cache: false, max_threads: 0, ..Default::default() },
-        )
-        .map_err(|e| match e {
-            Ok(n) => io::Error::new(io::ErrorKind::InvalidInput, format!("{n:?}")),
-            Err(ioe) => ioe,
-        })?;
-        let elapsed = t0.elapsed();
-        let mib = res.bytes_total as f64 / (1024.0 * 1024.0);
-        let mib_s = mib / elapsed.as_secs_f64().max(1e-9);
-        let rss_mib = peak_rss_kib() as f64 / 1024.0;
-        if json {
-            writeln!(
-                out,
-                "{{\"target\":{},\"bytes\":{},\"events\":{},\"templates\":{},\"ms\":{:.2},\"mib_per_sec\":{:.1},\"peak_rss_mib\":{:.2}}}",
-                json_quote(&res.label),
-                res.bytes_total,
-                res.state.total_events,
-                res.state.clusters.len(),
-                elapsed.as_secs_f64() * 1000.0,
-                mib_s,
-                rss_mib
-            )
-        } else {
-            writeln!(
-                out,
-                "zlog --bench {}: {:.1} MiB in {:.2} ms ({:.0} MiB/s | {} events -> {} templates | Peak RSS {:.2} MiB)",
-                res.label,
-                mib,
-                elapsed.as_secs_f64() * 1000.0,
-                mib_s,
-                res.state.total_events,
-                res.state.clusters.len(),
-                rss_mib
-            )
-        }
-    } else {
-        // 32 MiB in-memory streaming probe through a single continuous Read adapter (zero per-iter buffer re-init)
-        let mut block = Vec::with_capacity(256 * 1024);
-        let mut i = 0u32;
-        while block.len() + 96 <= 256 * 1024 {
-            let line = format!(
-                "2026-12-29T12:00:{:02}.123Z INFO [worker-{}] processed batch={} latency={}ms\n",
-                i % 60,
-                i % 16,
-                1000 + i,
-                12 + (i % 40)
-            );
-            block.extend_from_slice(line.as_bytes());
-            i += 1;
-        }
-        struct RepeatSlice<'a> {
-            buf: &'a [u8],
-            rem_iters: usize,
-            pos: usize,
-        }
-        impl std::io::Read for RepeatSlice<'_> {
-            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-                if self.rem_iters == 0 {
-                    return Ok(0);
-                }
-                let avail = &self.buf[self.pos..];
-                let n = avail.len().min(dst.len());
-                dst[..n].copy_from_slice(&avail[..n]);
-                self.pos += n;
-                if self.pos >= self.buf.len() {
-                    self.pos = 0;
-                    self.rem_iters -= 1;
-                }
-                Ok(n)
+        let r = scan_uncached(path, 0)?;
+        return emit(
+            Some(&r.label),
+            r.bytes_total,
+            r.state.total_events,
+            r.state.clusters.len(),
+            t0.elapsed().as_secs_f64(),
+            out,
+        );
+    }
+    let (mut block, mut i) = (Vec::with_capacity(256 * 1024), 0u32);
+    while block.len() + 96 <= 256 * 1024 {
+        let _ = writeln!(
+            block,
+            "2026-12-29T12:00:{:02}.123Z INFO [worker-{}] processed batch={} latency={}ms",
+            i % 60,
+            i % 16,
+            1000 + i,
+            12 + (i % 40)
+        );
+        i += 1;
+    }
+    struct RepeatSlice<'a>(&'a [u8], usize, usize);
+    impl io::Read for RepeatSlice<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            if self.1 == 0 {
+                return Ok(0);
             }
-        }
-        let iters = 128usize;
-        let total_bytes = (block.len() * iters) as u64;
-        let t0 = Instant::now();
-        let mut rdr = RepeatSlice { buf: &block, rem_iters: iters, pos: 0 };
-        let (st, _) = scan_reader_streaming(&mut rdr, 0, &ScanFilter::default());
-        let elapsed = t0.elapsed();
-        let mib = total_bytes as f64 / (1024.0 * 1024.0);
-        let mib_s = mib / elapsed.as_secs_f64().max(1e-9);
-        let rss_mib = peak_rss_kib() as f64 / 1024.0;
-        if json {
-            writeln!(
-                out,
-                "{{\"synthetic_bytes\":{total_bytes},\"events\":{},\"templates\":{},\"ms\":{:.2},\"mib_per_sec\":{:.1},\"peak_rss_mib\":{:.2}}}",
-                st.total_events,
-                st.clusters.len(),
-                elapsed.as_secs_f64() * 1000.0,
-                mib_s,
-                rss_mib
-            )
-        } else {
-            writeln!(
-                out,
-                "zlog --bench (in-memory {:.1} MiB single-core): {:.2} ms ({:.0} MiB/s | {} events -> {} template | Peak RSS {:.2} MiB)",
-                mib,
-                elapsed.as_secs_f64() * 1000.0,
-                mib_s,
-                st.total_events,
-                st.clusters.len(),
-                rss_mib
-            )
-        }
-    }
-}
-
-pub fn run_self_update(out: &mut dyn Write) -> io::Result<()> {
-    if std::env::var_os("ZLOG_OFFLINE").is_some_and(|v| v == "1") {
-        writeln!(out, "zlog --update: skipped (ZLOG_OFFLINE=1)")?;
-        return Ok(());
-    }
-    let api_url = format!("https://api.github.com/repos/{REPO_SLUG}/releases/latest");
-    let probe = Command::new("curl")
-        .args(["--proto", "=https", "--tlsv1.2", "-fsSL", "--max-time", "10", &api_url])
-        .stdin(Stdio::null())
-        .output();
-    match probe {
-        Ok(o) if o.status.success() => {
-            let body = String::from_utf8_lossy(&o.stdout);
-            let cur = format!("v{}", env!("CARGO_PKG_VERSION"));
-            if body.contains(&format!("\"tag_name\":\"{cur}\""))
-                || body.contains(&format!("\"tag_name\": \"{cur}\""))
-            {
-                writeln!(out, "zlog --update: already up to date ({cur}).")?;
-            } else {
-                writeln!(
-                    out,
-                    "zlog --update: new release available at https://github.com/{REPO_SLUG}/releases — re-run install.sh to verify SHA256SUMS and upgrade."
-                )?;
+            let n = (self.0.len() - self.2).min(dst.len());
+            dst[..n].copy_from_slice(&self.0[self.2..self.2 + n]);
+            self.2 += n;
+            if self.2 >= self.0.len() {
+                (self.2, self.1) = (0, self.1 - 1);
             }
-            Ok(())
-        }
-        _ => {
-            writeln!(
-                out,
-                "zlog --update: release endpoint https://github.com/{REPO_SLUG}/releases is not reachable yet (current build: v{}).",
-                env!("CARGO_PKG_VERSION")
-            )
+            Ok(n)
         }
     }
+    let (iters, t0) = (128usize, Instant::now());
+    let (st, _) =
+        scan_reader_streaming(&mut RepeatSlice(&block, iters, 0), 0, &ScanFilter::default());
+    emit(
+        None,
+        (block.len() * iters) as u64,
+        st.total_events,
+        st.clusters.len(),
+        t0.elapsed().as_secs_f64(),
+        out,
+    )
 }
 
 pub fn run_uninstall(purge_cache: bool, out: &mut dyn Write) -> io::Result<()> {
     let _ = unwire_all_agents(false, out)?;
-    if purge_cache && let Some(root) = cache_root_dir() {
-        // Leaf-only cleanup: NEVER call `remove_dir_all`! Delete only zlog's own leaf artifacts.
-        if let Ok(rd) = fs::read_dir(&root) {
-            for ent in rd.flatten() {
+    if purge_cache {
+        if let Some(cfg) = autoupdate_config_path() {
+            let _ = fs::remove_file(&cfg);
+            if let Some(dir) = cfg.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+        if let Some(root) = cache_root_dir() {
+            sweep_stale_update_dirs(&root);
+            for ent in fs::read_dir(&root).into_iter().flatten().flatten() {
                 let name = ent.file_name();
                 let Some(s) = name.to_str() else { continue };
-                if (s.starts_with("ckpt-") && s.ends_with(".zlidx"))
-                    || s.starts_with("zlog.key")
-                    || s.starts_with("telemetry.jsonl")
-                    || s.starts_with(".zlog-tmp-")
-                    || ((s.starts_with(".ckpt-")
-                        || s.starts_with(".zlog.key.")
-                        || s.starts_with(".telemetry."))
-                        && s.contains(".tmp."))
-                {
+                let is_ckpt = s.starts_with("ckpt-") && s.ends_with(".zlidx");
+                let is_known = ["zlog.key", "telemetry.jsonl", "autoupdate.", ".zlog-tmp-"]
+                    .iter()
+                    .any(|p| s.starts_with(p));
+                let is_tmp = s.contains(".tmp.")
+                    && [".ckpt-", ".zlog.key.", ".telemetry.", ".autoupdate."]
+                        .iter()
+                        .any(|p| s.starts_with(p));
+                if is_ckpt || is_known || is_tmp {
                     let _ = fs::remove_file(ent.path());
                 }
             }
-        }
-        let _ = fs::remove_dir(&root);
-        if let Some(parent) = root.parent()
-            && parent.file_name().and_then(|s| s.to_str()) == Some("zlog")
-        {
-            if let Ok(rd) = fs::read_dir(parent) {
-                for ent in rd.flatten() {
-                    let name = ent.file_name();
-                    let Some(s) = name.to_str() else { continue };
-                    if s.starts_with("telemetry.jsonl") || s.starts_with("zlog.key") {
+            let _ = fs::remove_dir(&root);
+            if let Some(parent) =
+                root.parent().filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("zlog"))
+            {
+                for ent in fs::read_dir(parent).into_iter().flatten().flatten() {
+                    if ent.file_name().to_str().is_some_and(|s| {
+                        s.starts_with("telemetry.jsonl") || s.starts_with("zlog.key")
+                    }) {
                         let _ = fs::remove_file(ent.path());
                     }
                 }
+                let _ = fs::remove_dir(parent);
             }
-            let _ = fs::remove_dir(parent);
+            writeln!(
+                out,
+                "zlog --uninstall: purged zlog cache entries in {}",
+                sanitize_tty_str(&root.display().to_string(), true)
+            )?;
         }
-        writeln!(
-            out,
-            "zlog --uninstall: purged zlog cache entries in {}",
-            sanitize_tty_str(&root.display().to_string(), true)
-        )?;
     }
     if let Ok(exe) = std::env::current_exe() {
         let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let disp = sanitize_tty_str(&exe.display().to_string(), true);
-        if matches!(name, "zlog" | "zlog.exe") && fs::remove_file(&exe).is_ok() {
-            writeln!(out, "zlog --uninstall: removed binary {disp}")?;
-            return Ok(());
+        if matches!(name, "zlog" | "zlog.exe") {
+            #[cfg(windows)]
+            if let Some(dir) = exe.parent() {
+                let retired = dir.join(format!(".zlog.exe.old.{}", std::process::id()));
+                let _ = fs::remove_file(&retired);
+                if fs::rename(&exe, &retired).is_ok() {
+                    let _ = fs::remove_file(&retired);
+                    writeln!(out, "zlog --uninstall: removed binary {disp}")?;
+                    return Ok(());
+                }
+            }
+            if fs::remove_file(&exe).is_ok() {
+                writeln!(out, "zlog --uninstall: removed binary {disp}")?;
+                return Ok(());
+            }
         }
         writeln!(out, "zlog --uninstall: binary location is {disp}")?;
     }

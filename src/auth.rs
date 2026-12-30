@@ -1,18 +1,19 @@
 //! Fast non-cryptographic mixing (`mix64`, `fast_hash64`), 8-lane superscalar NH-SipHash,
-//! SipHash-2-4 MACs, and OS CSPRNG per-user `0600` key management (`zlog.key`).
+//! SipHash-2-4 MACs, pure-Rust FIPS 180-4 SHA-256, and per-user `0600` key management (`zlog.key`).
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
 
 use crate::sys::{
-    atomic_replace_file, create_private_dir_all, le_u64, open_private_rw, open_private_temp,
+    atomic_replace_file, create_private_dir_all, fill_os_random, le_u64, open_private_rw,
+    open_private_temp,
 };
 
 #[inline(always)]
@@ -43,10 +44,10 @@ const fn const_u64_le(b: &[u8], i: usize) -> u64 {
 /// Ultra-low-latency `wyhash`-style 64-bit hash (`1..=4` `mulx` instructions for log tokens & lines).
 #[inline(always)]
 pub const fn rapid_hash64(bytes: &[u8]) -> u64 {
-    rapid_hash64_seed(bytes, 0x9e37_79b9_7f4a_7c15)
+    rapid_hash64_seed(bytes, LANE_K)
 }
 
-/// Seeded `wyhash`-style 64-bit hash (`const`-evaluatable for compile-time placeholder hashes & 128-bit checks).
+/// Seeded `wyhash`-style 64-bit hash (`const`-evaluatable for compile-time placeholder hashes).
 #[inline(always)]
 pub const fn rapid_hash64_seed(bytes: &[u8], init_seed: u64) -> u64 {
     const W0: u64 = 0xa076_1d64_78bd_642f;
@@ -56,43 +57,38 @@ pub const fn rapid_hash64_seed(bytes: &[u8], init_seed: u64) -> u64 {
     let mut seed = init_seed ^ fold_mul128(len as u64, W0);
     let (a, b) = if len <= 16 {
         if len >= 4 {
-            let delta = (len & 24) >> (len >> 3);
-            let a0 = (const_u32_le(bytes, 0) << 32) | const_u32_le(bytes, len - 4);
-            let b0 = (const_u32_le(bytes, delta) << 32) | const_u32_le(bytes, len - 4 - delta);
-            (a0, b0)
+            let d = (len & 24) >> (len >> 3);
+            (
+                (const_u32_le(bytes, 0) << 32) | const_u32_le(bytes, len - 4),
+                (const_u32_le(bytes, d) << 32) | const_u32_le(bytes, len - 4 - d),
+            )
         } else if len > 0 {
-            let a0 = ((bytes[0] as u64) << 16)
-                | ((bytes[len >> 1] as u64) << 8)
-                | (bytes[len - 1] as u64);
-            (a0, 0)
+            (
+                ((bytes[0] as u64) << 16)
+                    | ((bytes[len >> 1] as u64) << 8)
+                    | (bytes[len - 1] as u64),
+                0,
+            )
         } else {
             (0, 0)
         }
     } else {
-        let mut i = len;
-        let mut p = 0usize;
+        let (mut i, mut p) = (len, 0usize);
         if i > 48 {
-            let mut see1 = seed;
-            let mut see2 = seed;
+            let (mut s1, mut s2) = (seed, seed);
             while i > 48 {
                 seed = fold_mul128(const_u64_le(bytes, p) ^ W1, const_u64_le(bytes, p + 8) ^ seed);
-                see1 = fold_mul128(
-                    const_u64_le(bytes, p + 16) ^ W2,
-                    const_u64_le(bytes, p + 24) ^ see1,
-                );
-                see2 = fold_mul128(
-                    const_u64_le(bytes, p + 32) ^ W0,
-                    const_u64_le(bytes, p + 40) ^ see2,
-                );
-                p += 48;
-                i -= 48;
+                s1 =
+                    fold_mul128(const_u64_le(bytes, p + 16) ^ W2, const_u64_le(bytes, p + 24) ^ s1);
+                s2 =
+                    fold_mul128(const_u64_le(bytes, p + 32) ^ W0, const_u64_le(bytes, p + 40) ^ s2);
+                (p, i) = (p + 48, i - 48);
             }
-            seed ^= see1 ^ see2;
+            seed ^= s1 ^ s2;
         }
         while i > 16 {
             seed = fold_mul128(const_u64_le(bytes, p) ^ W1, const_u64_le(bytes, p + 8) ^ seed);
-            p += 16;
-            i -= 16;
+            (p, i) = (p + 16, i - 16);
         }
         (const_u64_le(bytes, len - 16), const_u64_le(bytes, len - 8))
     };
@@ -135,8 +131,7 @@ pub fn fast_hash64(bytes: &[u8]) -> u64 {
         lanes[i & 7] = step(lanes[i & 7], u64::from_le_bytes(*ch));
     }
     if !rem.is_empty() {
-        let idx = chunks.len() & 7;
-        lanes[idx] = step(lanes[idx], tail_u64(rem));
+        lanes[chunks.len() & 7] = step(lanes[chunks.len() & 7], tail_u64(rem));
     }
     lanes.iter().fold(LANE_K ^ (bytes.len() as u64), |h, &l| mix64(h ^ l))
 }
@@ -148,18 +143,22 @@ fn nh_acc(s: u64, rot: u32, w0: u64, k_lo: u64, w1: u64, k_hi: u64) -> u64 {
 
 /// 8-lane 64-byte superscalar NH-SipHash-2-4 (~40+ GiB/s) keyed by `secret`.
 pub fn keyed_fast_hash64(secret: &[u8; 32], bytes: &[u8]) -> u64 {
-    let k0 = le_u64(secret, 0) ^ 0xa076_1d64_78bd_642f;
-    let k1 = le_u64(secret, 8) ^ 0xe703_7ed1_a0b4_28db;
-    let k2 = le_u64(secret, 16) ^ 0x8ebc_6af0_9c88_c6e3;
-    let k3 = le_u64(secret, 24) ^ 0x5899_65cc_7537_4cc3;
-    let k4 = k0.rotate_left(29).wrapping_add(0x1d8e_4e27_c47d_124f);
-    let k5 = k1.rotate_left(31).wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let k6 = k2.rotate_left(37).wrapping_add(0xbf58_476d_1ce4_e5b9);
-    let k7 = k3.rotate_left(43).wrapping_add(0x94d0_49bb_1331_11eb);
-
+    let [k0, k1, k2, k3] = [
+        (0, 0xa076_1d64_78bd_642f),
+        (8, 0xe703_7ed1_a0b4_28db),
+        (16, 0x8ebc_6af0_9c88_c6e3),
+        (24, 0x5899_65cc_7537_4cc3),
+    ]
+    .map(|(o, c)| le_u64(secret, o) ^ c);
+    let [k4, k5, k6, k7] = [
+        (k0, 29, 0x1d8e_4e27_c47d_124f),
+        (k1, 31, 0x9e37_79b9_7f4a_7c15),
+        (k2, 37, 0xbf58_476d_1ce4_e5b9),
+        (k3, 43, 0x94d0_49bb_1331_11eb),
+    ]
+    .map(|(k, r, c)| k.rotate_left(r).wrapping_add(c));
     let mut s0 = k0 ^ (bytes.len() as u64);
     let (mut s1, mut s2, mut s3) = (k1.rotate_left(17), k2.rotate_left(33), k3.rotate_left(49));
-
     let (blocks, rest) = bytes.as_chunks::<64>();
     for b in blocks {
         s0 = nh_acc(s0, 29, le_u64(b, 0), k0, le_u64(b, 8), k4);
@@ -169,10 +168,10 @@ pub fn keyed_fast_hash64(secret: &[u8; 32], bytes: &[u8]) -> u64 {
     }
     let (chunks, rem) = rest.as_chunks::<8>();
     for (i, ch) in chunks.iter().enumerate() {
-        let w = u64::from_le_bytes(*ch);
-        s0 = s0
-            .rotate_left(23)
-            .wrapping_add(fold_mul128(w.wrapping_add(s0 ^ k0), [k4, k5, k6, k7][i & 3]));
+        s0 = s0.rotate_left(23).wrapping_add(fold_mul128(
+            u64::from_le_bytes(*ch).wrapping_add(s0 ^ k0),
+            [k4, k5, k6, k7][i & 3],
+        ));
     }
     if !rem.is_empty() {
         s1 = s1.rotate_left(19).wrapping_add(fold_mul128(
@@ -190,12 +189,9 @@ pub fn keyed_fast_hash64(secret: &[u8; 32], bytes: &[u8]) -> u64 {
 pub fn siphash24_keyed(secret: &[u8; 32], data: &[u8]) -> u64 {
     let k0 = le_u64(secret, 0) ^ le_u64(secret, 16).rotate_left(17);
     let k1 = le_u64(secret, 8) ^ le_u64(secret, 24).rotate_left(31);
-    let mut v0 = 0x736f6d6570736575u64 ^ k0;
-    let mut v1 = 0x646f72616e646f6du64 ^ k1;
-    let mut v2 = 0x6c7967656e657261u64 ^ k0;
-    let mut v3 = 0x7465646279746573u64 ^ k1;
-
-    macro_rules! sipround {
+    let (mut v0, mut v1) = (0x736f6d6570736575u64 ^ k0, 0x646f72616e646f6du64 ^ k1);
+    let (mut v2, mut v3) = (0x6c7967656e657261u64 ^ k0, 0x7465646279746573u64 ^ k1);
+    macro_rules! round {
         ($n:literal) => {
             for _ in 0..$n {
                 v0 = v0.wrapping_add(v1);
@@ -211,51 +207,124 @@ pub fn siphash24_keyed(secret: &[u8; 32], data: &[u8]) -> u64 {
             }
         };
     }
-
     let (chunks, rem) = data.as_chunks::<8>();
     for ch in chunks {
         let m = u64::from_le_bytes(*ch);
         v3 ^= m;
-        sipround!(2);
+        round!(2);
         v0 ^= m;
     }
     let last = rem
         .iter()
         .enumerate()
-        .fold(((data.len() & 0xff) as u64) << 56, |acc, (i, &b)| acc | ((b as u64) << (i * 8)));
+        .fold(((data.len() & 0xff) as u64) << 56, |a, (i, &b)| a | ((b as u64) << (i * 8)));
     v3 ^= last;
-    sipround!(2);
+    round!(2);
     v0 ^= last;
     v2 ^= 0xff;
-    sipround!(4);
+    round!(4);
     v0 ^ v1 ^ v2 ^ v3
 }
 
-static SECRET_CACHE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
+#[rustfmt::skip]
+const SHA256_K: [u32; 64] = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
 
-fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
-    #[cfg(unix)]
-    {
-        OpenOptions::new()
-            .read(true)
-            .open("/dev/urandom")
-            .is_ok_and(|mut u| u.read_exact(fresh).is_ok() && *fresh != [0u8; 32])
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (slot, word) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*word);
     }
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        unsafe extern "system" {
-            fn BCryptGenRandom(h: *mut core::ffi::c_void, p: *mut u8, n: u32, f: u32) -> i32;
-        }
-        let st = unsafe { BCryptGenRandom(core::ptr::null_mut(), fresh.as_mut_ptr(), 32, 2) };
-        st == 0 && *fresh != [0u8; 32]
+    for i in 16..64 {
+        let (x, y) = (w[i - 15], w[i - 2]);
+        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = fresh;
-        false
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (k, wi) in SHA256_K.iter().zip(w) {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let t1 =
+            h.wrapping_add(s1).wrapping_add((e & f) ^ (!e & g)).wrapping_add(*k).wrapping_add(wi);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        (h, g, f, e) = (g, f, e, d.wrapping_add(t1));
+        (d, c, b, a) = (c, b, a, t1.wrapping_add(t2));
+    }
+    for (st, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *st = st.wrapping_add(add);
     }
 }
+
+/// Streaming FIPS 180-4 SHA-256 digest (`64 KiB` bounded buffer).
+pub fn sha256_reader(mut src: impl Read) -> io::Result<[u8; 32]> {
+    const CHUNK: usize = 64 * 1024;
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let (mut buf, mut total) = (Vec::with_capacity(CHUNK + 72), 0u64);
+    loop {
+        buf.clear();
+        src.by_ref().take(CHUNK as u64).read_to_end(&mut buf)?;
+        total += buf.len() as u64;
+        let last = buf.len() < CHUNK;
+        if last {
+            buf.push(0x80);
+            while buf.len() % 64 != 56 {
+                buf.push(0);
+            }
+            buf.extend_from_slice(&(total * 8).to_be_bytes());
+        }
+        for block in buf.as_chunks::<64>().0 {
+            sha256_compress(&mut state, block);
+        }
+        if last {
+            let mut out = [0u8; 32];
+            for (i, w) in state.into_iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            return Ok(out);
+        }
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 of an in-memory byte slice.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    sha256_reader(data).expect("slice read is infallible")
+}
+
+pub fn sha256_hex_bytes(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        let _ = core::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}"));
+    }
+    s
+}
+
+#[cfg(unix)]
+fn is_nofollow_symlink_err(e: &io::Error) -> bool {
+    let Some(raw) = e.raw_os_error() else { return false };
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+    if raw == libc::EMLINK {
+        return true;
+    }
+    #[cfg(target_os = "netbsd")]
+    if raw == libc::EFTYPE {
+        return true;
+    }
+    raw == libc::ELOOP
+}
+
+static SECRET_CACHE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
 
 pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
     if crate::sys::is_elevated_setid() {
@@ -283,7 +352,7 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => return State::Missing,
             #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return State::Invalid,
+            Err(e) if is_nofollow_symlink_err(&e) => return State::Invalid,
             Err(e) if e.kind() == ErrorKind::PermissionDenied => return State::Invalid,
             Err(_) => return State::Transient,
         };
@@ -300,7 +369,10 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
             }
         }
         #[cfg(not(unix))]
-        if !f.metadata().is_ok_and(|m| m.is_file() && m.len() == 32) {
+        if !f
+            .metadata()
+            .is_ok_and(|m| m.is_file() && !crate::sys::is_symlink_or_junction(&m) && m.len() == 32)
+        {
             return State::Invalid;
         }
         let mut k = [0u8; 32];
@@ -319,18 +391,25 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
             create_private_dir_all(dir).ok()?;
             let lock_file = open_private_rw(&dir.join("zlog.key.lock"), false).ok()?;
             let dl = Instant::now() + Duration::from_secs(2);
-            while lock_file.try_lock().is_err() {
-                if Instant::now() >= dl {
-                    return valid_opt(read_existing(&key_path));
+            loop {
+                match lock_file.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => {
+                        if Instant::now() >= dl {
+                            return valid_opt(read_existing(&key_path));
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(fs::TryLockError::Error(_)) => break,
                 }
-                std::thread::sleep(Duration::from_millis(2));
             }
             let rechecked = match read_existing(&key_path) {
                 State::Valid(v) => Some(v),
                 State::Transient => return None,
                 State::Missing | State::Invalid => {
                     let mut fresh = [0u8; 32];
-                    if !fill_os_csprng(&mut fresh) {
+                    if !fill_os_random(&mut fresh) {
                         return None;
                     }
                     let (mut f, tmp) = open_private_temp(&key_path, "key").ok()?;
@@ -340,8 +419,6 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
                         return None;
                     }
                     drop(f);
-                    // Publish via `atomic_replace_file` (`rename`) inside the exclusive `flock` critical section
-                    // so `key_path` maintains `nlink == 1` at EVERY nanosecond for concurrent lockless swarm readers!
                     if atomic_replace_file(&tmp, &key_path).is_err() {
                         let _ = fs::remove_file(&tmp);
                     }

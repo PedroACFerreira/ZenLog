@@ -37,7 +37,9 @@ class Zenlog < Formula
     if build.head?
       system "cargo", "install", *std_cargo_args
     else
-      bin.install "zlog"
+      zlog_bin = (buildpath/"zlog").exist? ? buildpath/"zlog" : Dir[buildpath/"*/zlog"].first
+      odie "zlog binary not found in archive" unless zlog_bin
+      bin.install zlog_bin
     end
   end
 

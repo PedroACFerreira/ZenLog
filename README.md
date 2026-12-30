@@ -52,7 +52,7 @@ Linux and macOS:
 curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.sh | bash
 ```
 
-Windows (x86_64), in PowerShell:
+Windows 10 / Windows Server 2016 or newer (x86_64 and ARM64), in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.ps1 | iex
@@ -103,10 +103,11 @@ zlog --llm service.log              # compact text for a prompt
 zlog --json service.log             # structured output
 zlog --audit-agents --fix           # teach your installed agents to use zlog
 
-# Check it on your own machine
+# Check it on your own machine or update in place
 zlog --doctor
 zlog --verify service.log
 zlog --bench service.log
+zlog --update                       # or zlog --auto-update [on|off|status]
 ```
 
 `--audit-agents --fix` adds one skill file for each coding agent it finds: Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor. It does not edit your existing settings, and `--unwire-agents` removes the files again.
@@ -138,7 +139,7 @@ zlog --bench service.log
 3. **Rank.** Lines that differ only in values such as IDs, addresses, and durations become one template with a count. Failures and one-off events rank above retries and heartbeats.
 4. **Remember.** A small checkpoint in `~/.cache/zlog` records the result. If the log has only grown, the next run reads just the new part. If it was changed or rotated, `zlog` reads it all again.
 
-`zlog` never changes your logs, and it stays offline unless you run `zlog --update` to check for a new version. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details.
+`zlog` never changes your logs. Direct standalone installs check GitHub Releases for a newer SHA-256-verified release at most once every 24 hours in the background (and when you run `zlog --update`); package-manager installs and local builds never auto-update. Run `zlog --auto-update off` or set `ZLOG_NO_AUTO_UPDATE=1` or `ZLOG_OFFLINE=1` to keep it completely offline. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details.
 
 ## When zlog won't help
 

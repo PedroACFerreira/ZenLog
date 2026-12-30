@@ -11,4 +11,5 @@ First release.
 - **Repeat runs.** Checkpoints let `zlog` read only what was added since last time. A repeat run on a 1 GiB log takes about 0.4 ms.
 - **Low memory.** About 5 MiB, from a 10 MiB log to a 1 GiB log.
 - **Coding agents.** `--audit-agents --fix` adds a skill file for the coding agents it finds, and `--unwire-agents` removes it.
-- **Platforms.** Static Linux builds for x86_64 and ARM64, a glibc Linux build, macOS on Apple silicon and Intel, and Windows x86_64.
+- **Self-update.** `zlog --update [--check] [--force]` and `zlog --auto-update [on|off|status]` verify GitHub Releases against `SHA256SUMS` in pure Rust and swap binaries atomically, with a 24-hour background check for standalone installs.
+- **Platforms.** Eight release archives: Linux `x86_64` and `ARM64` (both static musl and glibc), macOS on Apple silicon and Intel, and Windows 10 / Windows Server 2016+ on `x86_64` and `ARM64`.

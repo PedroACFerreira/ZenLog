@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   gate:
@@ -39,13 +39,19 @@ jobs:
           fi
           grep -q "^## v$version" CHANGELOG.md
           ./scripts/set-repo-url.sh --check
+          cmp skills/zenlog/SKILL.md .agents/skills/zenlog/SKILL.md
           if grep -q 'your-org/' Cargo.toml; then
             echo "error: placeholder repository slug in Cargo.toml" >&2
             exit 1
           fi
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --release
+      - env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --document-private-items
+      - env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --locked --release
 
   build:
     name: build-${{ matrix.target }}
@@ -58,16 +64,28 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
+            musl: true
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            musl: false
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            musl: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            musl: false
           - target: aarch64-apple-darwin
-            os: macos-26-intel
+            os: macos-15
+            musl: false
           - target: x86_64-apple-darwin
             os: macos-26-intel
+            musl: false
           - target: x86_64-pc-windows-msvc
             os: windows-2022
+            musl: false
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            musl: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,10 +94,18 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Install musl toolchain (Linux static targets)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Test on the native target
-        if: matrix.target != 'aarch64-apple-darwin'
+        env:
+          TMPDIR: ${{ runner.temp }}
         run: cargo test --locked --release --target ${{ matrix.target }}
       - name: Check and package
         shell: bash
@@ -89,13 +115,14 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           stage="zenlog-$version-$TARGET"
           ext=""; [[ "$TARGET" != *windows* ]] || ext=".exe"
-          mkdir -p "$stage/docs" "$stage/skills/zenlog"
+          mkdir -p "$stage/docs" "$stage/skills/zenlog" "$stage/.agents/skills/zenlog"
           cp "target/$TARGET/release/zlog$ext" README.md CHANGELOG.md SECURITY.md COPYING LICENSE-MIT UNLICENSE "$stage/"
           cp docs/ARCHITECTURE.md docs/BENCHMARKS.md "$stage/docs/"
           cp skills/zenlog/SKILL.md "$stage/skills/zenlog/"
+          cp .agents/skills/zenlog/SKILL.md "$stage/.agents/skills/zenlog/"
           case "$TARGET" in
             *linux-musl)
-              if readelf -l "$stage/zlog" | grep -q INTERP || readelf -d "$stage/zlog" | grep -q NEEDED; then
+              if readelf -l "$stage/zlog" | grep -q INTERP || readelf -d "$stage/zlog" 2>/dev/null | grep -q NEEDED; then
                 echo "error: $TARGET binary is not static" >&2
                 exit 1
               fi ;;
@@ -103,14 +130,18 @@ jobs:
               codesign --force --sign - "$stage/zlog"
               codesign --verify --verbose "$stage/zlog" ;;
           esac
-          [[ "$TARGET" == aarch64-apple-darwin ]] || "$stage/zlog$ext" --version
+          ZLOG_NO_AUTO_UPDATE=1 "$stage/zlog$ext" --version
           if [[ -n "$ext" ]]; then
             cp scripts/install.ps1 "$stage/"
-            7z a "$stage.zip" "$stage"
+            if command -v 7z >/dev/null 2>&1; then
+              7z a "$stage.zip" "$stage"
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '$stage' -DestinationPath '$stage.zip' -Force"
+            fi
           else
             cp scripts/install.sh "$stage/"
             chmod 0755 "$stage/install.sh" "$stage/zlog"
-            tar -czf "$stage.tar.gz" "$stage"
+            COPYFILE_DISABLE=1 tar -czf "$stage.tar.gz" "$stage"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -123,7 +154,7 @@ jobs:
 
   publish:
     name: publish-release
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -140,13 +171,16 @@ jobs:
       - name: Write checksums and release notes
         shell: bash
         run: |
+          set -euo pipefail
           cd artifacts
-          files=(zenlog-*)
-          if [[ ${#files[@]} -ne 6 ]]; then
-            echo "error: expected 6 archives, got ${#files[@]}" >&2
+          shopt -s nullglob
+          files=(zenlog-*.tar.gz zenlog-*.zip)
+          if [[ ${#files[@]} -ne 8 ]]; then
+            echo "error: expected 8 archives, got ${#files[@]}" >&2
             exit 1
           fi
-          sha256sum "${files[@]}" > SHA256SUMS
+          LC_ALL=C sort < <(sha256sum "${files[@]}") -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
           cd ..
           awk -v h="## $GITHUB_REF_NAME" '
             /^## / { on = (index($0 " ", h " ") == 1); next }

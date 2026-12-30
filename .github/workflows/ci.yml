@@ -69,12 +69,16 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo doc --locked --no-deps --document-private-items
       - name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
         run: cargo test --locked --release
       - name: Build the static musl binary
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
           cargo build --locked --release --target x86_64-unknown-linux-musl
           bin=target/x86_64-unknown-linux-musl/release/zlog
-          if readelf -l "$bin" | grep -q INTERP || readelf -d "$bin" | grep -q NEEDED; then
+          if readelf -l "$bin" | grep -q INTERP || readelf -d "$bin" 2>/dev/null | grep -q NEEDED; then
             echo "error: the musl binary is not static" >&2
             exit 1
           fi
@@ -124,7 +128,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --release
+      - env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --locked --release
       - name: Smoke-test the Windows installer
         if: runner.os == 'Windows'
         shell: pwsh

@@ -14,13 +14,13 @@ use crate::{
     simd::{ChunkHazards, Severity},
     sketch::{Hll10, TimeHistogram},
     sys::{
-        FileStamp, atomic_write_private, cache_root_dir, create_private_dir_all, le_i64, le_u16,
-        le_u32, le_u64, open_private_ro, pread_full,
+        FileStamp, atomic_write_private, cache_root_dir, create_private_dir_all, le_u32, le_u64,
+        open_private_ro, pread_full,
     },
 };
 
 const MAGIC: &[u8; 8] = b"ZLOGIDX1";
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 const HEAD_PROBE_CAP: usize = 64 * 1024;
 const ANCHOR_PROBE_CAP: usize = 4 * 1024;
 const DEFAULT_MAX_CACHE_MB: u64 = 512;
@@ -31,35 +31,41 @@ pub struct CheckpointHit {
     pub state: DrainState,
     pub byte_offset: u64,
     pub line_offset: u64,
+    pub head_hash: u64,
 }
 
 pub fn cache_file_for_log(canon_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = cache_root_dir()?;
     let path_h = fast_hash64(canon_path.as_os_str().as_encoded_bytes());
-    let file = root.join(format!("ckpt-{path_h:016x}.zlidx"));
-    Some((root, file))
+    Some((root.clone(), root.join(format!("ckpt-{path_h:016x}.zlidx"))))
 }
 
-fn compute_head_and_anchor_hashes(file: &fs::File, offset: u64) -> io::Result<(u64, u64)> {
+fn compute_head_and_anchor_hashes(
+    file: &fs::File,
+    offset: u64,
+    known_head_hash: Option<u64>,
+) -> io::Result<(u64, u64)> {
+    let anchor_len = (offset.min(ANCHOR_PROBE_CAP as u64)) as usize;
+    if let Some(head_hash) = known_head_hash {
+        let mut abuf = [0u8; ANCHOR_PROBE_CAP];
+        let got_a = pread_full(file, &mut abuf[..anchor_len], offset - anchor_len as u64)?;
+        return Ok((head_hash, fast_hash64(&abuf[..got_a])));
+    }
     let head_len = (offset.min(HEAD_PROBE_CAP as u64)) as usize;
     let mut head_buf = vec![0u8; head_len];
     let got_h = pread_full(file, &mut head_buf, 0)?;
     let head_hash = fast_hash64(&head_buf[..got_h]);
-
-    let anchor_len = (offset.min(ANCHOR_PROBE_CAP as u64)) as usize;
     let anchor_hash = if offset <= HEAD_PROBE_CAP as u64 && got_h >= anchor_len {
         fast_hash64(&head_buf[got_h - anchor_len..got_h])
     } else {
-        let anchor_off = offset - anchor_len as u64;
-        let mut anchor_buf = [0u8; ANCHOR_PROBE_CAP];
-        let got_a = pread_full(file, &mut anchor_buf[..anchor_len], anchor_off)?;
-        fast_hash64(&anchor_buf[..got_a])
+        let mut abuf = [0u8; ANCHOR_PROBE_CAP];
+        let got_a = pread_full(file, &mut abuf[..anchor_len], offset - anchor_len as u64)?;
+        fast_hash64(&abuf[..got_a])
     };
-
     Ok((head_hash, anchor_hash))
 }
 
-/// Loads a verified `ZLOGIDX1` checkpoint if `file` has either stayed identical or been strictly appended to.
+/// Loads a verified `ZLOGIDX1` checkpoint if `file` has stayed identical or been strictly appended to.
 pub fn load_append_checkpoint(
     canon_path: &Path,
     file: &fs::File,
@@ -71,53 +77,54 @@ pub fn load_append_checkpoint(
     let (root, ckpt_path) = cache_file_for_log(canon_path)?;
     let secret = cache_secret_for_dir(&root)?;
     let (cf, meta) = open_private_ro(&ckpt_path)?;
-    if meta.len() < (HEADER_LEN as u64 + 8) || meta.len() > MAX_CACHE_FILE_BYTES {
+    if !(HEADER_LEN as u64 + 8..=MAX_CACHE_FILE_BYTES).contains(&meta.len()) {
         return None;
     }
-    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_CACHE_FILE_BYTES as usize));
+    let mut raw = Vec::with_capacity(meta.len() as usize);
     cf.take(MAX_CACHE_FILE_BYTES + 1).read_to_end(&mut raw).ok()?;
-    if raw.len() < HEADER_LEN + 8
-        || raw.len() as u64 > MAX_CACHE_FILE_BYTES
+    if !(HEADER_LEN + 8..=MAX_CACHE_FILE_BYTES as usize).contains(&raw.len())
         || &raw[0..8] != MAGIC
         || le_u32(&raw, 8) != FORMAT_VERSION
     {
         return None;
     }
 
-    let stored_mac = le_u64(&raw, raw.len() - 8);
-    let body = &raw[..raw.len() - 8];
-    let expected_mac = siphash24_keyed(&secret, &keyed_fast_hash64(&secret, body).to_le_bytes());
-    if stored_mac != expected_mac {
-        return None;
-    }
-
-    let saved_dev = le_u64(body, 16);
-    let saved_ino = le_u64(body, 24);
-    let saved_off = le_u64(body, 32);
-    let saved_lines = le_u64(body, 40);
-    let saved_head_h = le_u64(body, 48);
-    let saved_anchor_h = le_u64(body, 56);
-    let saved_mtime = le_u64(body, 64);
-    let saved_ctime = le_u64(body, 72);
-
-    // Reject rotated (`ino` mismatch), truncated (`size < saved_off`), or in-place rewritten files immediately.
-    if saved_off == 0
-        || stamp.size < saved_off
-        || (stamp.ino != 0 && saved_ino != 0 && (stamp.ino != saved_ino || stamp.dev != saved_dev))
-        || (stamp.size == saved_off
-            && (stamp.mtime_ns != saved_mtime || stamp.ctime_ns != saved_ctime))
+    let (body, mac_bytes) = raw.split_at(raw.len() - 8);
+    if le_u64(mac_bytes, 0)
+        != siphash24_keyed(&secret, &keyed_fast_hash64(&secret, body).to_le_bytes())
     {
         return None;
     }
 
-    let (cur_head_h, cur_anchor_h) = compute_head_and_anchor_hashes(file, saved_off).ok()?;
+    let [
+        saved_dev,
+        saved_ino,
+        saved_off,
+        saved_lines,
+        saved_head_h,
+        saved_anchor_h,
+        saved_mt,
+        saved_ct,
+    ] = [16, 24, 32, 40, 48, 56, 64, 72].map(|off| le_u64(body, off));
+    if saved_off == 0
+        || stamp.size < saved_off
+        || (stamp.ino != 0 && saved_ino != 0 && (stamp.ino != saved_ino || stamp.dev != saved_dev))
+        || (stamp.size == saved_off && (stamp.mtime_ns != saved_mt || stamp.ctime_ns != saved_ct))
+    {
+        return None;
+    }
+
+    let (cur_head_h, cur_anchor_h) = compute_head_and_anchor_hashes(file, saved_off, None).ok()?;
     if cur_head_h != saved_head_h || cur_anchor_h != saved_anchor_h {
         return None;
     }
 
-    let mut state = deserialize_drain_state(&body[HEADER_LEN..])?;
-    state.rebuild_indexes();
-    Some(CheckpointHit { state, byte_offset: saved_off, line_offset: saved_lines })
+    Some(CheckpointHit {
+        state: deserialize_drain_state(&body[HEADER_LEN..])?,
+        byte_offset: saved_off,
+        line_offset: saved_lines,
+        head_hash: cur_head_h,
+    })
 }
 
 pub fn save_append_checkpoint(
@@ -127,6 +134,7 @@ pub fn save_append_checkpoint(
     byte_offset: u64,
     line_offset: u64,
     state: &DrainState,
+    known_head_hash: Option<u64>,
 ) -> Option<()> {
     if byte_offset < 64 * 1024 || state.clusters.len() > 16_384 {
         return None;
@@ -134,30 +142,33 @@ pub fn save_append_checkpoint(
     let (root, ckpt_path) = cache_file_for_log(canon_path)?;
     create_private_dir_all(&root).ok()?;
     let secret = cache_secret_for_dir(&root)?;
-    let (head_h, anchor_h) = compute_head_and_anchor_hashes(file, byte_offset).ok()?;
+    let (head_h, anchor_h) =
+        compute_head_and_anchor_hashes(file, byte_offset, known_head_hash).ok()?;
 
-    let mut buf = Vec::with_capacity(8192);
-    buf.extend_from_slice(MAGIC);
-    buf.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&stamp.dev.to_le_bytes());
-    buf.extend_from_slice(&stamp.ino.to_le_bytes());
-    buf.extend_from_slice(&byte_offset.to_le_bytes());
-    buf.extend_from_slice(&line_offset.to_le_bytes());
-    buf.extend_from_slice(&head_h.to_le_bytes());
-    buf.extend_from_slice(&anchor_h.to_le_bytes());
-    buf.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
-    buf.extend_from_slice(&stamp.ctime_ns.to_le_bytes());
-    debug_assert_eq!(buf.len(), HEADER_LEN);
+    let mut w = ByteWriter(Vec::with_capacity(8192));
+    w.bytes(MAGIC);
+    w.u32(FORMAT_VERSION);
+    w.u32(0);
+    w.u64s(&[
+        stamp.dev,
+        stamp.ino,
+        byte_offset,
+        line_offset,
+        head_h,
+        anchor_h,
+        stamp.mtime_ns,
+        stamp.ctime_ns,
+    ]);
+    debug_assert_eq!(w.0.len(), HEADER_LEN);
 
-    serialize_drain_state(state, &mut buf);
-    if (buf.len() + 8) as u64 > MAX_CACHE_FILE_BYTES {
+    serialize_drain_state(state, &mut w);
+    if (w.0.len() + 8) as u64 > MAX_CACHE_FILE_BYTES {
         return None;
     }
-    let mac = siphash24_keyed(&secret, &keyed_fast_hash64(&secret, &buf).to_le_bytes());
-    buf.extend_from_slice(&mac.to_le_bytes());
+    let mac = siphash24_keyed(&secret, &keyed_fast_hash64(&secret, &w.0).to_le_bytes());
+    w.u64(mac);
 
-    atomic_write_private(&ckpt_path, "zlidx", &buf).ok()?;
+    atomic_write_private(&ckpt_path, "zlidx", &w.0).ok()?;
     if crate::sys::should_sweep_cache("ZLOG_CACHE_MAX_MB") {
         enforce_cache_budget(&root);
     }
@@ -165,19 +176,16 @@ pub fn save_append_checkpoint(
 }
 
 pub fn enforce_cache_budget(root: &Path) {
-    let max_mb = std::env::var_os("ZLOG_CACHE_MAX_MB")
+    let max_bytes = std::env::var_os("ZLOG_CACHE_MAX_MB")
         .and_then(|s| s.to_str()?.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_MAX_CACHE_MB);
-    let max_bytes = max_mb.saturating_mul(1024 * 1024);
+        .unwrap_or(DEFAULT_MAX_CACHE_MB)
+        .saturating_mul(1024 * 1024);
     let Ok(rd) = fs::read_dir(root) else { return };
-    let mut entries = Vec::new();
-    let mut total = 0u64;
+    let (mut entries, mut total) = (Vec::new(), 0u64);
     for ent in rd.flatten() {
         let p = ent.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("zlidx") {
-            continue;
-        }
-        if let Ok(m) = ent.metadata()
+        if p.extension().and_then(|e| e.to_str()) == Some("zlidx")
+            && let Ok(m) = ent.metadata()
             && m.is_file()
         {
             total += m.len();
@@ -203,302 +211,197 @@ pub fn enforce_cache_budget(root: &Path) {
     }
 }
 
-fn push_str_u32(buf: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
-    buf.extend_from_slice(b);
+struct ByteWriter(Vec<u8>);
+struct ByteReader<'a> {
+    b: &'a [u8],
+    cur: usize,
 }
 
-fn read_str_u32(b: &[u8], cur: &mut usize) -> Option<String> {
-    if *cur + 4 > b.len() {
-        return None;
-    }
-    let len = le_u32(b, *cur) as usize;
-    *cur += 4;
-    if *cur + len > b.len() {
-        return None;
-    }
-    let s = core::str::from_utf8(&b[*cur..*cur + len]).ok()?.to_string();
-    *cur += len;
-    Some(s)
+macro_rules! impl_le_io {
+    ($($name:ident : $ty:ty : $n:literal),* $(,)?) => {
+        impl ByteWriter { $(fn $name(&mut self, v: $ty) { self.0.extend_from_slice(&v.to_le_bytes()); })* }
+        impl<'a> ByteReader<'a> { $(fn $name(&mut self) -> Option<$ty> { Some(<$ty>::from_le_bytes(self.take($n)?.try_into().ok()?)) })* }
+    };
 }
+impl_le_io!(u8: u8: 1, u16: u16: 2, u32: u32: 4, u64: u64: 8, i64: i64: 8);
 
-fn push_opt_i64(buf: &mut Vec<u8>, v: Option<i64>) {
-    match v {
-        Some(x) => {
-            buf.push(1);
-            buf.extend_from_slice(&x.to_le_bytes());
+impl ByteWriter {
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn u64s(&mut self, vs: &[u64]) {
+        vs.iter().for_each(|&v| self.u64(v));
+    }
+    fn str(&mut self, s: &str) {
+        self.u32(s.len() as u32);
+        self.bytes(s.as_bytes());
+    }
+    fn opt_i64(&mut self, v: Option<i64>) {
+        self.bool(v.is_some());
+        if let Some(x) = v {
+            self.i64(x);
         }
-        None => buf.push(0),
     }
-}
-
-fn read_opt_i64(b: &[u8], cur: &mut usize) -> Option<Option<i64>> {
-    let tag = *b.get(*cur)?;
-    *cur += 1;
-    match tag {
-        0 => Some(None),
-        1 => {
-            if *cur + 8 > b.len() {
-                return None;
-            }
-            let v = le_i64(b, *cur);
-            *cur += 8;
-            Some(Some(v))
+    fn opt_str(&mut self, v: Option<&str>) {
+        self.bool(v.is_some());
+        if let Some(s) = v {
+            self.str(s);
         }
-        _ => None,
     }
 }
 
-fn serialize_drain_state(st: &DrainState, buf: &mut Vec<u8>) {
-    buf.extend_from_slice(&st.raw_lf_count.to_le_bytes());
-    buf.extend_from_slice(&st.total_events.to_le_bytes());
-    buf.extend_from_slice(&st.total_lines_in_events.to_le_bytes());
-    buf.extend_from_slice(&st.healthy_before_failure.to_le_bytes());
-    buf.extend_from_slice(&st.overflow_events.to_le_bytes());
-    buf.push(u8::from(st.truncated_stream));
-    for &lc in &st.level_counts {
-        buf.extend_from_slice(&lc.to_le_bytes());
+impl<'a> ByteReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let s = self.b.get(self.cur..self.cur.checked_add(n)?)?;
+        self.cur += n;
+        Some(s)
     }
-    // Hazards
-    buf.extend_from_slice(&st.hazards.lf_count.to_le_bytes());
-    buf.extend_from_slice(&st.hazards.crlf_count.to_le_bytes());
-    buf.extend_from_slice(&st.hazards.nul_count.to_le_bytes());
-    push_opt_i64(buf, st.hazards.first_nul_off.map(|x| x as i64));
-    buf.extend_from_slice(&st.hazards.invalid_utf8_count.to_le_bytes());
-    push_opt_i64(buf, st.hazards.first_invalid_utf8_off.map(|x| x as i64));
-    // HLL (1024 bytes)
-    buf.extend_from_slice(&st.unique_raw_hll.regs);
-    // Timeline
-    buf.push(u8::from(st.timeline.seeded));
-    buf.extend_from_slice(&st.timeline.min_ts_ms.to_le_bytes());
-    buf.extend_from_slice(&st.timeline.max_ts_ms.to_le_bytes());
-    buf.extend_from_slice(&st.timeline.bucket_ms.to_le_bytes());
+    fn bool(&mut self) -> Option<bool> {
+        Some(self.u8()? != 0)
+    }
+    fn u64s<const N: usize>(&mut self) -> Option<[u64; N]> {
+        let mut a = [0u64; N];
+        for x in &mut a {
+            *x = self.u64()?;
+        }
+        Some(a)
+    }
+    fn str(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        Some(core::str::from_utf8(self.take(n)?).ok()?.to_string())
+    }
+    fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(f(self)?)),
+            _ => None,
+        }
+    }
+    fn sev(&mut self) -> Option<Severity> {
+        match self.u8()? {
+            0 => Some(Severity::Unknown),
+            1 => Some(Severity::Debug),
+            2 => Some(Severity::Info),
+            3 => Some(Severity::Warn),
+            4 => Some(Severity::Error),
+            5 => Some(Severity::Fatal),
+            _ => None,
+        }
+    }
+}
+
+fn serialize_drain_state(st: &DrainState, w: &mut ByteWriter) {
+    w.u64s(&[
+        st.raw_lf_count,
+        st.total_events,
+        st.total_lines_in_events,
+        st.healthy_before_failure,
+        st.overflow_events,
+    ]);
+    w.bool(st.truncated_stream);
+    w.u64s(&st.level_counts);
+    w.u64s(&[st.hazards.lf_count, st.hazards.crlf_count, st.hazards.nul_count]);
+    w.opt_i64(st.hazards.first_nul_off.map(|x| x as i64));
+    w.u64(st.hazards.invalid_utf8_count);
+    w.opt_i64(st.hazards.first_invalid_utf8_off.map(|x| x as i64));
+    w.bytes(&st.unique_raw_hll.regs);
+    w.bool(st.timeline.seeded);
+    for v in [st.timeline.min_ts_ms, st.timeline.max_ts_ms, st.timeline.bucket_ms] {
+        w.i64(v);
+    }
     for i in 0..64 {
-        buf.extend_from_slice(&st.timeline.events[i].to_le_bytes());
-        buf.extend_from_slice(&st.timeline.errors[i].to_le_bytes());
+        w.u64s(&[st.timeline.events[i], st.timeline.errors[i]]);
     }
-    // First failure
-    match &st.first_failure {
-        None => buf.push(0),
-        Some(ff) => {
-            buf.push(1);
-            buf.extend_from_slice(&ff.line_no.to_le_bytes());
-            push_opt_i64(buf, ff.ts_ms);
-            buf.push(ff.severity as u8);
-            buf.extend_from_slice(&ff.preceding_healthy_events.to_le_bytes());
-            push_str_u32(buf, &ff.summary);
-            match &ff.full_text {
-                None => buf.push(0),
-                Some(ft) => {
-                    buf.push(1);
-                    push_str_u32(buf, ft);
-                }
-            }
-        }
+    w.bool(st.first_failure.is_some());
+    if let Some(ff) = &st.first_failure {
+        w.u64(ff.line_no);
+        w.opt_i64(ff.ts_ms);
+        w.u8(ff.severity as u8);
+        w.u64(ff.preceding_healthy_events);
+        w.str(&ff.summary);
+        w.opt_str(ff.full_text.as_deref());
     }
-    // Clusters
-    buf.extend_from_slice(&(st.clusters.len() as u32).to_le_bytes());
+    w.u32(st.clusters.len() as u32);
     for cl in &st.clusters {
-        buf.extend_from_slice(&cl.sig_hash.to_le_bytes());
-        buf.push(cl.severity as u8);
-        buf.push(u8::from(cl.is_multiline));
-        buf.extend_from_slice(&(cl.tokens.len() as u16).to_le_bytes());
-        for (tok, &var) in cl.tokens.iter().zip(cl.is_var.iter()) {
-            buf.push(u8::from(var));
-            push_str_u32(buf, tok);
+        w.u64(cl.sig_hash);
+        w.u8(cl.severity as u8);
+        w.bool(cl.is_multiline);
+        w.u16(cl.tokens.len() as u16);
+        for (tok, &var) in cl.tokens.iter().zip(&cl.is_var) {
+            w.bool(var);
+            w.str(tok);
         }
-        buf.extend_from_slice(&cl.count.to_le_bytes());
-        buf.extend_from_slice(&cl.first_line.to_le_bytes());
-        buf.extend_from_slice(&cl.last_line.to_le_bytes());
-        push_opt_i64(buf, cl.first_ts_ms);
-        push_opt_i64(buf, cl.last_ts_ms);
-        push_str_u32(buf, &cl.sample_body);
-        match &cl.sample_multiline {
-            None => buf.push(0),
-            Some(sm) => {
-                buf.push(1);
-                push_str_u32(buf, sm);
-            }
-        }
-        buf.extend_from_slice(&cl.slot_min_ms.to_le_bytes());
-        buf.extend_from_slice(&cl.slot_span_ms.to_le_bytes());
-        for &ts_c in &cl.time_slots {
-            buf.extend_from_slice(&ts_c.to_le_bytes());
-        }
+        w.u64s(&[cl.count, cl.first_line, cl.last_line]);
+        w.opt_i64(cl.first_ts_ms);
+        w.opt_i64(cl.last_ts_ms);
+        w.str(&cl.sample_body);
+        w.opt_str(cl.sample_multiline.as_deref());
+        w.i64(cl.slot_min_ms);
+        w.i64(cl.slot_span_ms);
+        w.u64s(&cl.time_slots);
     }
-}
-
-fn sev_from_u8(v: u8) -> Option<Severity> {
-    Some(match v {
-        0 => Severity::Unknown,
-        1 => Severity::Debug,
-        2 => Severity::Info,
-        3 => Severity::Warn,
-        4 => Severity::Error,
-        5 => Severity::Fatal,
-        _ => return None,
-    })
 }
 
 fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
-    let mut cur = 0usize;
-    let need = |cur: usize, n: usize| cur + n <= b.len();
-    if !need(cur, 40 + 1 + 48 + 24) {
-        return None;
-    }
-    let raw_lf_count = le_u64(b, cur);
-    cur += 8;
-    let total_events = le_u64(b, cur);
-    cur += 8;
-    let total_lines_in_events = le_u64(b, cur);
-    cur += 8;
-    let healthy_before_failure = le_u64(b, cur);
-    cur += 8;
-    let overflow_events = le_u64(b, cur);
-    cur += 8;
-    let truncated_stream = b[cur] != 0;
-    cur += 1;
-    let mut level_counts = [0u64; 6];
-    for lc in &mut level_counts {
-        *lc = le_u64(b, cur);
-        cur += 8;
-    }
-    if !need(cur, 24) {
-        return None;
-    }
-    let lf_count = le_u64(b, cur);
-    cur += 8;
-    let crlf_count = le_u64(b, cur);
-    cur += 8;
-    let nul_count = le_u64(b, cur);
-    cur += 8;
-    let first_nul_off = read_opt_i64(b, &mut cur)?.map(|x| x as u64);
-    if !need(cur, 8) {
-        return None;
-    }
-    let invalid_utf8_count = le_u64(b, cur);
-    cur += 8;
-    let first_invalid_utf8_off = read_opt_i64(b, &mut cur)?.map(|x| x as u64);
-
-    if !need(cur, 1024 + 1 + 24 + 64 * 16) {
-        return None;
-    }
-    let mut hll = Hll10::default();
-    hll.regs.copy_from_slice(&b[cur..cur + 1024]);
-    cur += 1024;
-
-    let seeded = b[cur] != 0;
-    cur += 1;
-    let min_ts_ms = le_i64(b, cur);
-    cur += 8;
-    let max_ts_ms = le_i64(b, cur);
-    cur += 8;
-    let bucket_ms = le_i64(b, cur).max(1);
-    cur += 8;
-    let mut events = [0u64; 64];
-    let mut errors = [0u64; 64];
-    for i in 0..64 {
-        events[i] = le_u64(b, cur);
-        cur += 8;
-        errors[i] = le_u64(b, cur);
-        cur += 8;
-    }
-
-    let ff_tag = *b.get(cur)?;
-    cur += 1;
-    let first_failure = if ff_tag == 0 {
-        None
-    } else if ff_tag == 1 {
-        if !need(cur, 8) {
-            return None;
-        }
-        let line_no = le_u64(b, cur);
-        cur += 8;
-        let ts_ms = read_opt_i64(b, &mut cur)?;
-        let severity = sev_from_u8(*b.get(cur)?)?;
-        cur += 1;
-        if !need(cur, 8) {
-            return None;
-        }
-        let preceding_healthy_events = le_u64(b, cur);
-        cur += 8;
-        let summary = read_str_u32(b, &mut cur)?;
-        let ft_tag = *b.get(cur)?;
-        cur += 1;
-        let full_text = if ft_tag == 1 { Some(read_str_u32(b, &mut cur)?) } else { None };
-        Some(FirstFailureRecord {
-            line_no,
-            ts_ms,
-            severity,
-            summary,
-            full_text,
-            preceding_healthy_events,
-        })
-    } else {
-        return None;
+    let mut r = ByteReader { b, cur: 0 };
+    let [
+        raw_lf_count,
+        total_events,
+        total_lines_in_events,
+        healthy_before_failure,
+        overflow_events,
+    ] = r.u64s()?;
+    let (truncated_stream, level_counts) = (r.bool()?, r.u64s::<6>()?);
+    let [lf_count, crlf_count, nul_count] = r.u64s()?;
+    let hazards = ChunkHazards {
+        lf_count,
+        crlf_count,
+        nul_count,
+        first_nul_off: r.opt(ByteReader::i64)?.map(|x| x as u64),
+        invalid_utf8_count: r.u64()?,
+        first_invalid_utf8_off: r.opt(ByteReader::i64)?.map(|x| x as u64),
     };
-
-    if !need(cur, 4) {
-        return None;
+    let mut unique_raw_hll = Hll10::default();
+    unique_raw_hll.regs.copy_from_slice(r.take(1024)?);
+    let (seeded, min_ts_ms, max_ts_ms, bucket_ms) =
+        (r.bool()?, r.i64()?, r.i64()?, r.i64()?.max(1));
+    let (mut events, mut errors) = ([0u64; 64], [0u64; 64]);
+    for i in 0..64 {
+        (events[i], errors[i]) = (r.u64()?, r.u64()?);
     }
-    let n_clusters = le_u32(b, cur) as usize;
-    cur += 4;
+    let first_failure = r.opt(|r| {
+        Some(FirstFailureRecord {
+            line_no: r.u64()?,
+            ts_ms: r.opt(ByteReader::i64)?,
+            severity: r.sev()?,
+            preceding_healthy_events: r.u64()?,
+            summary: r.str()?,
+            full_text: r.opt(ByteReader::str)?,
+        })
+    })?;
+    let n_clusters = r.u32()? as usize;
     if n_clusters > 16_384 {
         return None;
     }
     let mut clusters = Vec::with_capacity(n_clusters);
     for _ in 0..n_clusters {
-        if !need(cur, 8 + 1 + 1 + 2) {
-            return None;
-        }
-        let sig_hash = le_u64(b, cur);
-        cur += 8;
-        let severity = sev_from_u8(b[cur])?;
-        cur += 1;
-        let is_multiline = b[cur] != 0;
-        cur += 1;
-        let n_toks = le_u16(b, cur) as usize;
-        cur += 2;
+        let (sig_hash, severity, is_multiline, n_toks) =
+            (r.u64()?, r.sev()?, r.bool()?, r.u16()? as usize);
         if n_toks > 256 {
             return None;
         }
-        let mut tokens = Vec::with_capacity(n_toks);
-        let mut is_var = Vec::with_capacity(n_toks);
+        let (mut tokens, mut is_var) = (Vec::with_capacity(n_toks), Vec::with_capacity(n_toks));
         for _ in 0..n_toks {
-            let v = *b.get(cur)? != 0;
-            cur += 1;
-            let tok = read_str_u32(b, &mut cur)?;
-            is_var.push(v);
-            tokens.push(tok);
+            is_var.push(r.bool()?);
+            tokens.push(r.str()?);
         }
-        if !need(cur, 24) {
-            return None;
-        }
-        let count = le_u64(b, cur);
-        cur += 8;
-        let first_line = le_u64(b, cur);
-        cur += 8;
-        let last_line = le_u64(b, cur);
-        cur += 8;
-        let first_ts_ms = read_opt_i64(b, &mut cur)?;
-        let last_ts_ms = read_opt_i64(b, &mut cur)?;
-        let sample_body = read_str_u32(b, &mut cur)?;
-        let sm_tag = *b.get(cur)?;
-        cur += 1;
-        let sample_multiline = if sm_tag == 1 { Some(read_str_u32(b, &mut cur)?) } else { None };
-        if !need(cur, 16 + 16 * 8) {
-            return None;
-        }
-        let slot_min_ms = le_i64(b, cur);
-        cur += 8;
-        let slot_span_ms = le_i64(b, cur);
-        cur += 8;
-        let mut time_slots = [0u64; 16];
-        for ts_c in &mut time_slots {
-            *ts_c = le_u64(b, cur);
-            cur += 8;
-        }
+        let [count, first_line, last_line] = r.u64s()?;
+        let (first_ts_ms, last_ts_ms) = (r.opt(ByteReader::i64)?, r.opt(ByteReader::i64)?);
+        let (sample_body, sample_multiline) = (r.str()?, r.opt(ByteReader::str)?);
+        let (slot_min_ms, slot_span_ms, time_slots) = (r.i64()?, r.i64()?, r.u64s::<16>()?);
         clusters.push(TemplateCluster {
             sig_hash,
             severity,
@@ -517,23 +420,12 @@ fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
             slot_span_ms,
         });
     }
-
     let mut st = DrainState {
         clusters,
-        exact_map: Default::default(),
-        buckets: Default::default(),
         timeline: TimeHistogram { min_ts_ms, max_ts_ms, events, errors, bucket_ms, seeded },
-        unique_raw_hll: hll,
-        hazards: ChunkHazards {
-            lf_count,
-            crlf_count,
-            nul_count,
-            first_nul_off,
-            invalid_utf8_count,
-            first_invalid_utf8_off,
-        },
+        unique_raw_hll,
+        hazards,
         raw_lf_count,
-        logical_start_lf_delta: 0,
         total_events,
         total_lines_in_events,
         level_counts,
@@ -541,7 +433,6 @@ fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
         healthy_before_failure,
         overflow_events,
         truncated_stream,
-        retained_bytes: 0,
         ..DrainState::default()
     };
     st.rebuild_lookup_tables();

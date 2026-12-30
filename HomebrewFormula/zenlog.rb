@@ -4,27 +4,26 @@ class Zenlog < Formula
   version "0.1.0"
   license any_of: ["MIT", "Unlicense"]
 
-  # The zero checksums are placeholders. Fill them in from SHA256SUMS after each
-  # release (see .github/RELEASE-CHECKLIST.md).
+  # Official v0.1.0 release SHA-256 digests from SHA256SUMS.
   on_macos do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "9b29899a4873f2ef4ac0408383e402a52387d2b57afb1b44481d8da8e89e4238"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "57ad68e155a56f689c38ebd05d15c0ba9d4e2a54c7ecc1e314693d8a0c3d5c17"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "872a1bfc0341077594c535b85f0f28f9bb5be30a38e3c0e349b0bd127689a5ce"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+      sha256 "7f3f4fb09900a72a40568a9d9959113c384da9373f712005150e5c49f3d83d5e"
     end
   end
 

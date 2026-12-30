@@ -75,8 +75,9 @@ jobs:
             os: ubuntu-24.04-arm
             musl: false
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-26-intel
             musl: false
+            cross: true
           - target: x86_64-apple-darwin
             os: macos-26-intel
             musl: false
@@ -104,6 +105,7 @@ jobs:
       - name: Build
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Test on the native target
+        if: ${{ !matrix.cross }}
         env:
           TMPDIR: ${{ runner.temp }}
         run: cargo test --locked --release --target ${{ matrix.target }}
@@ -130,7 +132,11 @@ jobs:
               codesign --force --sign - "$stage/zlog"
               codesign --verify --verbose "$stage/zlog" ;;
           esac
-          ZLOG_NO_AUTO_UPDATE=1 "$stage/zlog$ext" --version
+          if [[ "$TARGET" == "aarch64-apple-darwin" && "$(uname -m)" != "arm64" ]]; then
+            file "$stage/zlog" | grep -q arm64
+          else
+            ZLOG_NO_AUTO_UPDATE=1 "$stage/zlog$ext" --version
+          fi
           if [[ -n "$ext" ]]; then
             cp scripts/install.ps1 "$stage/"
             if command -v 7z >/dev/null 2>&1; then

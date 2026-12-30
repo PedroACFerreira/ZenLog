@@ -262,13 +262,13 @@
     <p class="note" style="margin-bottom:48px">Real <code>zlog</code> 0.1.0 output, captured from generated 50,000-line logs. Token counts assume 4 bytes per token.</p>
 
     <section id="speed">
-      <h2>Up to 22x faster cold, and up to 2,130x faster on tailed logs</h2>
-      <p class="lede">The first run reads the whole file. After that, <code>zlog</code> picks up where it stopped and reads only what was added.</p>
+      <h2>Up to 22x faster cold, 9.8x vs jaq on JSONL, and up to 3,000x faster on tailed logs</h2>
+      <p class="lede">The first run reads the whole file with SIMD chunk scanning and Drain clustering. After that, <code>zlog</code> picks up where it stopped and reads only what was added.</p>
       <div class="panel">
         <div class="controls">
-          <div class="group three" id="log" aria-label="Log size">
-            <button class="btn" type="button" aria-pressed="true" data-v="10">10 MiB</button>
-            <button class="btn" type="button" aria-pressed="false" data-v="100">100 MiB</button>
+          <div class="group three" id="log" aria-label="Workload">
+            <button class="btn" type="button" aria-pressed="true" data-v="256">256 MiB log</button>
+            <button class="btn" type="button" aria-pressed="false" data-v="jsonl">128 MiB JSONL</button>
             <button class="btn" type="button" aria-pressed="false" data-v="1g">1 GiB, opened before</button>
           </div>
           <div class="group" id="metric" aria-label="Measure">
@@ -277,12 +277,11 @@
           </div>
         </div>
         <div aria-live="polite">
-          <div class="row us"><span id="n0">zlog</span><span class="track"><span class="fill" id="b0" style="width:4.5%"></span></span><span id="v0">8.69 ms</span></div>
-          <div class="row"><span id="n1">lnav -n</span><span class="track"><span class="fill" id="b1" style="width:100%"></span></span><span id="v1">194.01 ms</span></div>
-          <p class="result" id="result">Up to 22x faster</p>
+          <div id="rows"></div>
+          <p class="result" id="result">3.3x faster than lnav, 1.65x faster than gawk</p>
         </div>
       </div>
-      <p class="note">Medians from hyperfine on an AMD Ryzen 9 9950X3D, Fedora Linux. <code>lnav</code> is a full interactive viewer and does different work, so read this as time to get through a file. <a href="https://github.com/PedroACFerreira/ZenLog/blob/main/docs/BENCHMARKS.md">Method</a></p>
+      <p class="note">Medians from hyperfine 2.0 on an AMD Ryzen 9 9950X3D, Fedora Linux. <code>lnav</code> is a full interactive viewer and <code>jq</code>/<code>jaq</code> are general JSON processors, so read this as time and memory to get a root-cause digest. <a href="https://github.com/PedroACFerreira/ZenLog/blob/main/docs/BENCHMARKS.md">Method &amp; full suite</a></p>
     </section>
 
     <section id="platforms">
@@ -432,19 +431,44 @@
       render();
 
       var bench = {
-        "10": { names: ["zlog", "lnav -n"], time: [8.69, 194.01, "Up to 22x faster"], ram: [4.95, 37.26, "7.5x less memory"] },
-        "100": { names: ["zlog", "lnav -n"], time: [76.96, 1224.6, "16x faster"], ram: [5.12, 80.83, "16x less memory"] },
-        "1g": { names: ["Repeat run", "First run"], time: [0.39, 831.4, "Up to 2,130x faster when little was added"], ram: [3.5, 5.07, "About 5 MiB, even for a 1 GiB log"] }
+        "256": {
+          time: { bars: [["zlog", 374.0], ["gawk 5.3", 618.4], ["lnav -n", 1250.1]], text: "3.34x faster than lnav, 1.65x faster than gawk (up to 22x faster on 10 MiB)" },
+          ram:  { bars: [["zlog", 3.27], ["gawk 5.3", 4.86], ["lnav -n", 139.18]], text: "42.6x less memory than lnav" }
+        },
+        "jsonl": {
+          time: { bars: [["zlog", 154.7], ["jq 1.8", 1031.8], ["jaq 3.2", 1509.7]], text: "9.8x faster than jaq, 6.7x faster than jq (37.2 ms on idle host)" },
+          ram:  { bars: [["zlog", 3.18], ["jq 1.8", 3.98], ["jaq 3.2", 135.82]], text: "42.7x less memory than jaq (and 65x less than DuckDB at 207.7 MiB)" }
+        },
+        "1g": {
+          time: { bars: [["Repeat run", 0.39], ["Cold 1 GiB", 357.5]], text: "Up to 3,000x faster when little was added (2.8 GiB/s cold)" },
+          ram:  { bars: [["Repeat run", 3.18], ["Cold 1 GiB", 5.07]], text: "3.2 to 5.1 MiB RAM, even on a 1 GiB production log" }
+        }
       };
-      var log = "10", metric = "time";
+      var log = "256", metric = "time";
       function draw() {
-        var b = bench[log], m = b[metric];
-        [0, 1].forEach(function (i) {
-          $("n" + i).textContent = b.names[i];
-          $("b" + i).style.width = (m[i] / m[1] * 100) + "%";
-          $("v" + i).textContent = m[i].toLocaleString("en-US", { minimumFractionDigits: m[i] > 200 ? 1 : 2 }) + (metric === "time" ? " ms" : " MiB");
+        var m = bench[log][metric];
+        var max = Math.max.apply(null, m.bars.map(function (b) { return b[1]; }));
+        var rows = $("rows");
+        rows.textContent = "";
+        m.bars.forEach(function (item, i) {
+          var r = document.createElement("div");
+          r.className = i === 0 ? "row us" : "row";
+          var n = document.createElement("span");
+          n.textContent = item[0];
+          var tr = document.createElement("span");
+          tr.className = "track";
+          var fl = document.createElement("span");
+          fl.className = "fill";
+          fl.style.width = (item[1] / max * 100) + "%";
+          tr.appendChild(fl);
+          var v = document.createElement("span");
+          v.textContent = item[1].toLocaleString("en-US", { minimumFractionDigits: item[1] > 200 ? 1 : 2 }) + (metric === "time" ? " ms" : " MiB");
+          r.appendChild(n);
+          r.appendChild(tr);
+          r.appendChild(v);
+          rows.appendChild(r);
         });
-        $("result").textContent = m[2];
+        $("result").textContent = m.text;
       }
       pick("log", function (b) { log = b.dataset.v; draw(); });
       pick("metric", function (b) { metric = b.dataset.v; draw(); });

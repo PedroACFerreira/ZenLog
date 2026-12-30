@@ -2,10 +2,34 @@
 //! Keeps Python exceptions, Rust panics/backtraces, Go goroutine dumps, Java/Node stack frames,
 //! and indented error payloads intact as single logical events while capping memory strictly.
 
+use std::sync::LazyLock;
+
+use memchr::memmem::Finder;
+
 use crate::simd::{ParsedLine, Severity, parse_line, strip_ansi};
 
 pub const MAX_EVENT_BYTES: usize = 32 * 1024;
 pub const MAX_CONTINUATION_LINES: usize = 96;
+
+static F_PANIC_COLON: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"panic:"));
+static F_FATAL_COLON: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"fatal error:"));
+static F_PANICKED_AT: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"panicked at "));
+static F_GO_SRC: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b".go:"));
+static F_TB_HDR: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"Traceback (most recent call last):"));
+static F_ARROW: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b" -> "));
+static F_J_STACK: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"stack\""));
+static F_J_STACKTRACE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"stacktrace\""));
+static F_J_STACK_TRACE: LazyLock<Finder<'static>> =
+    LazyLock::new(|| Finder::new(b"\"stack_trace\""));
+static F_J_TRACEBACK: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"traceback\""));
+static F_J_EXC_INFO: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"exc_info\""));
+static F_J_BACKTRACE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"backtrace\""));
+
+#[inline]
+pub fn contains_traceback_header(b: &[u8]) -> bool {
+    b.len() >= 34 && F_TB_HDR.find(b).is_some()
+}
 
 #[derive(Clone, Debug)]
 pub struct LogicalEvent {
@@ -208,9 +232,7 @@ pub fn line_can_bridge_blank(raw_line: &[u8]) -> bool {
     if line.len() + 1 >= MAX_EVENT_BYTES {
         return false;
     }
-    if memchr::memmem::find(line, b"panic:").is_some()
-        || memchr::memmem::find(line, b"fatal error:").is_some()
-    {
+    if F_PANIC_COLON.find(line).is_some() || F_FATAL_COLON.find(line).is_some() {
         return true;
     }
     let tr = trim_start(line);
@@ -218,12 +240,12 @@ pub fn line_can_bridge_blank(raw_line: &[u8]) -> bool {
         return true;
     }
     tr.starts_with(b"{")
-        && (memchr::memmem::find(tr, b"\"stack\"").is_some()
-            || memchr::memmem::find(tr, b"\"stacktrace\"").is_some()
-            || memchr::memmem::find(tr, b"\"stack_trace\"").is_some()
-            || memchr::memmem::find(tr, b"\"traceback\"").is_some()
-            || memchr::memmem::find(tr, b"\"exc_info\"").is_some()
-            || memchr::memmem::find(tr, b"\"backtrace\"").is_some())
+        && (F_J_STACK.find(tr).is_some()
+            || F_J_STACKTRACE.find(tr).is_some()
+            || F_J_STACK_TRACE.find(tr).is_some()
+            || F_J_TRACEBACK.find(tr).is_some()
+            || F_J_EXC_INFO.find(tr).is_some()
+            || F_J_BACKTRACE.find(tr).is_some())
 }
 
 /// Context-aware continuation check shared identically by `EventStitcher` and `slicer::align_chunk_slice`:
@@ -260,7 +282,7 @@ pub fn is_continuation_after(prev_raw_line: Option<&[u8]>, raw_line: &[u8]) -> b
         if trimmed.starts_with(b"Traceback (most recent call last):") {
             return true;
         }
-        if memchr::memmem::find(pt, b"panicked at ").is_some() {
+        if F_PANICKED_AT.find(pt).is_some() {
             return true;
         }
         // Go goroutine header followed by unindented function frame (`main.main()`, `pkg.Fn(...)`)
@@ -269,7 +291,7 @@ pub fn is_continuation_after(prev_raw_line: Option<&[u8]>, raw_line: &[u8]) -> b
         }
     }
     // Go tab-indented `.go:` source line followed by the next unindented Go function frame or `created by`
-    if prev.starts_with(b"\t") && memchr::memmem::find(prev, b".go:").is_some() {
+    if prev.starts_with(b"\t") && F_GO_SRC.find(prev).is_some() {
         return looks_like_go_func_frame(trimmed);
     }
     false
@@ -385,6 +407,17 @@ impl EventStitcher {
     }
 
     #[inline]
+    pub fn would_continue_or_shape(&self, raw_line: &[u8]) -> bool {
+        raw_line.is_empty()
+            || is_continuation_after(
+                (!self.prev_line_buf.is_empty()).then_some(self.prev_line_buf.as_slice()),
+                raw_line,
+            )
+            || (self.expect_python_exc_line
+                && is_python_exception_line_prefix(trim_start(raw_line)))
+    }
+
+    #[inline]
     pub fn active_start_line(&self) -> Option<u64> {
         self.active.as_ref().map(|e| e.start_line)
     }
@@ -452,7 +485,7 @@ impl EventStitcher {
                 cur.line_count += 1;
                 cur.is_multiline = true;
 
-                if trimmed.contains("Traceback (most recent call last):") {
+                if contains_traceback_header(trimmed.as_bytes()) {
                     self.expect_python_exc_line = true;
                 }
                 if is_python_exception_line_prefix(trimmed.as_bytes()) {
@@ -460,7 +493,7 @@ impl EventStitcher {
                         cur.severity = Severity::Error;
                     }
                     if cur.primary_body.starts_with("Traceback (most recent call last)")
-                        && !cur.primary_body.contains(" -> ")
+                        && F_ARROW.find(cur.primary_body.as_bytes()).is_none()
                     {
                         cur.primary_body.push_str(" -> ");
                         cur.primary_body.push_str(trimmed);
@@ -520,7 +553,7 @@ impl EventStitcher {
         let parsed: ParsedLine<'_> = parse_line(clean);
         let grep_matched = grep_pat.map(|p| raw_line_matches_grep(clean, &parsed, p));
         let body_str = clamp_utf8(parsed.body_bytes(), 4096);
-        if body_str.contains("Traceback (most recent call last):") {
+        if contains_traceback_header(body_str.as_bytes()) {
             self.expect_python_exc_line = true;
         }
 
@@ -610,5 +643,9 @@ pub fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> &[u8] {
 }
 
 pub fn clamp_utf8(bytes: &[u8], max_bytes: usize) -> String {
-    String::from_utf8_lossy(truncate_utf8_bytes(bytes, max_bytes)).into_owned()
+    let t = truncate_utf8_bytes(bytes, max_bytes);
+    match core::str::from_utf8(t) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(t).into_owned(),
+    }
 }

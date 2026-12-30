@@ -18,12 +18,12 @@ use crate::{
 
 pub const CHUNK_BYTES: usize = 256 * 1024;
 pub const OVERLAP_BYTES: usize = 256 * 1024;
-const LOOKBEHIND_BYTES: usize = 64 * 1024;
+const LOOKBEHIND_BYTES: usize = 68 * 1024;
 const MIN_PARALLEL_BYTES: u64 = 1024 * 1024; // >= 1 MiB
-const HELPER_WAKE_COST: Duration = Duration::from_micros(180);
+const HELPER_WAKE_COST: Duration = Duration::from_micros(120);
 
 pub fn max_worker_threads() -> usize {
-    crate::sys::effective_worker_threads(4, 16)
+    crate::sys::effective_worker_threads(4, 4)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -203,6 +203,8 @@ fn run_chunk_range<S, FoldChunk>(
 where
     FoldChunk: Fn(&mut S, SlicedWindow<'_>),
 {
+    let mut prev_win_start = 0u64;
+    let mut prev_win_end = 0u64;
     for idx in start_idx..end_idx {
         let off = base_offset + (idx * CHUNK_BYTES) as u64;
         if off >= target_end {
@@ -210,7 +212,25 @@ where
         }
         let look_len = ((off - base_offset).min(LOOKBEHIND_BYTES as u64)) as usize;
         let max_after = ((target_end - off).min((CHUNK_BYTES + OVERLAP_BYTES) as u64)) as usize;
-        let got_total = pread_full(fh, &mut buf[..look_len + max_after], off - look_len as u64)?;
+        let want_start = off - look_len as u64;
+        let want_total = look_len + max_after;
+        let want_end = want_start + want_total as u64;
+        let reuse_len = if prev_win_end > want_start && want_start >= prev_win_start {
+            let roff = (want_start - prev_win_start) as usize;
+            let rlen = (prev_win_end.min(want_end) - want_start) as usize;
+            buf.copy_within(roff..roff + rlen, 0);
+            rlen
+        } else {
+            0
+        };
+        let got_new = if reuse_len < want_total {
+            pread_full(fh, &mut buf[reuse_len..want_total], want_start + reuse_len as u64)?
+        } else {
+            0
+        };
+        let got_total = reuse_len + got_new;
+        prev_win_start = want_start;
+        prev_win_end = want_start + got_total as u64;
         if got_total <= look_len {
             break;
         }
@@ -300,7 +320,7 @@ where
 
     let rem_chunks = total_chunks - 1;
     let thread_cap =
-        if requested_threads > 0 { requested_threads.min(16) } else { max_worker_threads() };
+        if requested_threads > 0 { requested_threads.min(4) } else { max_worker_threads() };
     let max_threads = if thread_cap <= 1 || span < MIN_PARALLEL_BYTES {
         1
     } else {

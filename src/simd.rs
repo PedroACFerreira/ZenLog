@@ -99,6 +99,12 @@ pub fn scan_chunk_hazards(
     h
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChunkFastFlags {
+    pub pure_ascii: bool,
+    pub has_ansi: bool,
+}
+
 /// Seam-exact chunk hazard & UTF-8 validator:
 /// - `prev_utf8_tail`: 0..=3 trailing incomplete UTF-8 bytes from the end of the preceding chunk (or lookbehind).
 /// - Returns `(ChunkHazards, (new_trailing_utf8_bytes, new_trailing_utf8_len))` where `len` is `0..=3`.
@@ -109,7 +115,27 @@ pub fn scan_chunk_hazards_with_seam(
     allow_trailing_utf8_split: bool,
     prev_ended_with_cr: bool,
 ) -> (ChunkHazards, ([u8; 3], usize)) {
-    let mut out = scan_bytes_dispatched(buf, base_offset);
+    let (h, tail, _) = scan_chunk_hazards_with_seam_flags(
+        buf,
+        base_offset,
+        prev_utf8_tail,
+        allow_trailing_utf8_split,
+        prev_ended_with_cr,
+    );
+    (h, tail)
+}
+
+pub fn scan_chunk_hazards_with_seam_flags(
+    buf: &[u8],
+    base_offset: u64,
+    prev_utf8_tail: &[u8],
+    allow_trailing_utf8_split: bool,
+    prev_ended_with_cr: bool,
+) -> (ChunkHazards, ([u8; 3], usize), ChunkFastFlags) {
+    let (mut out, mut flags) = scan_bytes_dispatched(buf, base_offset);
+    if !prev_utf8_tail.is_empty() {
+        flags.pure_ascii = false;
+    }
     if prev_ended_with_cr && buf.first() == Some(&b'\n') {
         out.crlf_count += 1;
     }
@@ -119,14 +145,19 @@ pub fn scan_chunk_hazards_with_seam(
         let mut start_in_buf = 0usize;
         if !prev_utf8_tail.is_empty() {
             let cont_n = buf.iter().take(3).take_while(|&&b| (b & 0xC0) == 0x80).count();
-            let mut stitched = [0u8; 7];
+            let look = cont_n + usize::from(cont_n < buf.len());
+            let mut stitched = [0u8; 8];
             let p_len = prev_utf8_tail.len().min(3);
             stitched[..p_len].copy_from_slice(&prev_utf8_tail[..p_len]);
-            stitched[p_len..p_len + cont_n].copy_from_slice(&buf[..cont_n]);
+            stitched[p_len..p_len + look].copy_from_slice(&buf[..look]);
             let total_s = p_len + cont_n;
+            let look_s = p_len + look;
             match core::str::from_utf8(&stitched[..total_s]) {
                 Ok(_) => {
                     start_in_buf = cont_n;
+                }
+                Err(e) if e.valid_up_to() >= p_len => {
+                    start_in_buf = e.valid_up_to() - p_len;
                 }
                 Err(e)
                     if e.error_len().is_none()
@@ -134,15 +165,18 @@ pub fn scan_chunk_hazards_with_seam(
                         && total_s <= 3
                         && allow_trailing_utf8_split =>
                 {
-                    // Tiny chunk (< 3 bytes) still mid-char: preserve `prev_utf8_tail + buf` (`<= 3` bytes total)!
                     let mut comb = [0u8; 3];
                     comb[..total_s].copy_from_slice(&stitched[..total_s]);
-                    return (out, (comb, total_s));
+                    return (out, (comb, total_s), flags);
                 }
                 Err(_) => {
                     out.first_invalid_utf8_off = Some(base_offset.saturating_sub(p_len as u64));
                     out.invalid_utf8_count += 1;
-                    start_in_buf = 0;
+                    let step = match core::str::from_utf8(&stitched[..look_s]) {
+                        Err(e2) => (e2.valid_up_to() + e2.error_len().unwrap_or(total_s)).max(1),
+                        Ok(_) => total_s,
+                    };
+                    start_in_buf = step.saturating_sub(p_len).min(cont_n);
                 }
             }
         }
@@ -156,7 +190,7 @@ pub fn scan_chunk_hazards_with_seam(
         next_tail.0[..rlen].copy_from_slice(&rem[..rlen]);
         next_tail.1 = rlen;
     }
-    (out, next_tail)
+    (out, next_tail, flags)
 }
 
 fn validate_utf8_stream<'a>(
@@ -196,7 +230,7 @@ fn validate_utf8_stream<'a>(
     &[]
 }
 
-fn scan_bytes_dispatched(buf: &[u8], base_offset: u64) -> ChunkHazards {
+fn scan_bytes_dispatched(buf: &[u8], base_offset: u64) -> (ChunkHazards, ChunkFastFlags) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx512bw") {
@@ -216,9 +250,10 @@ fn scan_bytes_dispatched(buf: &[u8], base_offset: u64) -> ChunkHazards {
     }
 }
 
-pub fn scan_scalar(buf: &[u8], base_offset: u64) -> ChunkHazards {
+pub fn scan_scalar(buf: &[u8], base_offset: u64) -> (ChunkHazards, ChunkFastFlags) {
     let mut h = ChunkHazards::default();
     let mut has_non_ascii = false;
+    let mut has_ansi = false;
     let mut prev_cr = false;
     for (i, &b) in buf.iter().enumerate() {
         if b == b'\n' {
@@ -231,6 +266,8 @@ pub fn scan_scalar(buf: &[u8], base_offset: u64) -> ChunkHazards {
             if h.first_nul_off.is_none() {
                 h.first_nul_off = Some(base_offset + i as u64);
             }
+        } else if b == 0x1b {
+            has_ansi = true;
         }
         has_non_ascii |= b >= 0x80;
         prev_cr = b == b'\r';
@@ -238,18 +275,20 @@ pub fn scan_scalar(buf: &[u8], base_offset: u64) -> ChunkHazards {
     if has_non_ascii {
         h.invalid_utf8_count = 1;
     }
-    h
+    (h, ChunkFastFlags { pure_ascii: !has_non_ascii, has_ansi })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> ChunkHazards {
+unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> (ChunkHazards, ChunkFastFlags) {
     use core::arch::x86_64::*;
     let mut h = ChunkHazards::default();
     let mut has_non_ascii = 0i32;
+    let mut has_ansi_m = 0u32;
     let mut prev_cr_bit = 0u32;
     let v_lf = _mm256_set1_epi8(b'\n' as i8);
     let v_cr = _mm256_set1_epi8(b'\r' as i8);
+    let v_esc = _mm256_set1_epi8(0x1b);
     let v_zero = _mm256_setzero_si256();
 
     let mut off = 0usize;
@@ -258,6 +297,7 @@ unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> ChunkHazards {
         let lf_m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_lf)) as u32;
         let cr_m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_cr)) as u32;
         let nul_m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_zero)) as u32;
+        has_ansi_m |= _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_esc)) as u32;
         has_non_ascii |= _mm256_movemask_epi8(v);
 
         h.lf_count += lf_m.count_ones() as u64;
@@ -286,6 +326,8 @@ unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> ChunkHazards {
             if h.first_nul_off.is_none() {
                 h.first_nul_off = Some(base_offset + (off + i) as u64);
             }
+        } else if b == 0x1b {
+            has_ansi_m = 1;
         }
         if b >= 0x80 {
             has_non_ascii = 1;
@@ -295,18 +337,20 @@ unsafe fn scan_avx2(buf: &[u8], base_offset: u64) -> ChunkHazards {
     if has_non_ascii != 0 {
         h.invalid_utf8_count = 1;
     }
-    h
+    (h, ChunkFastFlags { pure_ascii: has_non_ascii == 0, has_ansi: has_ansi_m != 0 })
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn scan_avx512(buf: &[u8], base_offset: u64) -> ChunkHazards {
+unsafe fn scan_avx512(buf: &[u8], base_offset: u64) -> (ChunkHazards, ChunkFastFlags) {
     use core::arch::x86_64::*;
     let mut h = ChunkHazards::default();
     let mut has_non_ascii = 0u64;
+    let mut has_ansi_m = 0u64;
     let mut prev_cr_bit = 0u64;
     let v_lf = _mm512_set1_epi8(b'\n' as i8);
     let v_cr = _mm512_set1_epi8(b'\r' as i8);
+    let v_esc = _mm512_set1_epi8(0x1b);
     let v_zero = _mm512_setzero_si512();
 
     let mut off = 0usize;
@@ -315,6 +359,7 @@ unsafe fn scan_avx512(buf: &[u8], base_offset: u64) -> ChunkHazards {
         let lf_m = _mm512_cmpeq_epi8_mask(v, v_lf);
         let cr_m = _mm512_cmpeq_epi8_mask(v, v_cr);
         let nul_m = _mm512_cmpeq_epi8_mask(v, v_zero);
+        has_ansi_m |= _mm512_cmpeq_epi8_mask(v, v_esc);
         has_non_ascii |= _mm512_movepi8_mask(v);
 
         h.lf_count += lf_m.count_ones() as u64;
@@ -343,6 +388,8 @@ unsafe fn scan_avx512(buf: &[u8], base_offset: u64) -> ChunkHazards {
             if h.first_nul_off.is_none() {
                 h.first_nul_off = Some(base_offset + (off + i) as u64);
             }
+        } else if b == 0x1b {
+            has_ansi_m = 1;
         }
         if b >= 0x80 {
             has_non_ascii = 1;
@@ -352,16 +399,18 @@ unsafe fn scan_avx512(buf: &[u8], base_offset: u64) -> ChunkHazards {
     if has_non_ascii != 0 {
         h.invalid_utf8_count = 1;
     }
-    h
+    (h, ChunkFastFlags { pure_ascii: has_non_ascii == 0, has_ansi: has_ansi_m != 0 })
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> ChunkHazards {
+unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> (ChunkHazards, ChunkFastFlags) {
     use core::arch::aarch64::*;
     let mut h = ChunkHazards::default();
     let mut has_non_ascii = false;
+    let mut has_ansi = false;
     let mut prev_cr = false;
     let v_lf = unsafe { vdupq_n_u8(b'\n') };
+    let v_esc = unsafe { vdupq_n_u8(0x1b) };
     let v_zero = unsafe { vdupq_n_u8(0) };
 
     let mut off = 0usize;
@@ -370,6 +419,10 @@ unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> ChunkHazards {
         let max_b = unsafe { vmaxvq_u8(v) };
         if max_b >= 0x80 {
             has_non_ascii = true;
+        }
+        let esc_eq = unsafe { vceqq_u8(v, v_esc) };
+        if unsafe { vmaxvq_u8(esc_eq) } != 0 {
+            has_ansi = true;
         }
         let lf_eq = unsafe { vceqq_u8(v, v_lf) };
         let nul_eq = unsafe { vceqq_u8(v, v_zero) };
@@ -406,6 +459,8 @@ unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> ChunkHazards {
             if h.first_nul_off.is_none() {
                 h.first_nul_off = Some(base_offset + (off + i) as u64);
             }
+        } else if b == 0x1b {
+            has_ansi = true;
         }
         has_non_ascii |= b >= 0x80;
         prev_cr = b == b'\r';
@@ -413,7 +468,7 @@ unsafe fn scan_neon(buf: &[u8], base_offset: u64) -> ChunkHazards {
     if has_non_ascii {
         h.invalid_utf8_count = 1;
     }
-    h
+    (h, ChunkFastFlags { pure_ascii: !has_non_ascii, has_ansi })
 }
 
 /// Strips ANSI CSI/OSC escape sequences only when `0x1b` is present; borrows `line` otherwise.
@@ -646,16 +701,38 @@ pub fn parse_leading_timestamp(b: &[u8]) -> Option<(i64, usize)> {
         && b[13] == b':'
         && b[16] == b':'
     {
-        let year = four_digits(b, 0)?;
-        let month = two_digits(b, 5)?;
-        let day = two_digits(b, 8)?;
-        let hour = two_digits(b, 11)?;
-        let min = two_digits(b, 14)?;
-        let sec = two_digits(b, 17)?;
+        let d0 = b[0].wrapping_sub(b'0');
+        let d1 = b[1].wrapping_sub(b'0');
+        let d2 = b[2].wrapping_sub(b'0');
+        let d3 = b[3].wrapping_sub(b'0');
+        let d5 = b[5].wrapping_sub(b'0');
+        let d6 = b[6].wrapping_sub(b'0');
+        let d8 = b[8].wrapping_sub(b'0');
+        let d9 = b[9].wrapping_sub(b'0');
+        let d11 = b[11].wrapping_sub(b'0');
+        let d12 = b[12].wrapping_sub(b'0');
+        let d14 = b[14].wrapping_sub(b'0');
+        let d15 = b[15].wrapping_sub(b'0');
+        let d17 = b[17].wrapping_sub(b'0');
+        let d18 = b[18].wrapping_sub(b'0');
+        if (d0 | d1 | d2 | d3 | d5 | d6 | d8 | d9 | d11 | d12 | d14 | d15 | d17 | d18) > 9
+            && [d0, d1, d2, d3, d5, d6, d8, d9, d11, d12, d14, d15, d17, d18]
+                .into_iter()
+                .any(|x| x > 9)
+        {
+            return None;
+        }
+        let year = (u32::from(d0) * 1000 + u32::from(d1) * 100 + u32::from(d2) * 10 + u32::from(d3))
+            as i32;
+        let month = u32::from(d5) * 10 + u32::from(d6);
+        let day = u32::from(d8) * 10 + u32::from(d9);
+        let hour = u32::from(d11) * 10 + u32::from(d12);
+        let min = u32::from(d14) * 10 + u32::from(d15);
+        let sec = u32::from(d17) * 10 + u32::from(d18);
         if hour > 23 || min > 59 || sec > 60 {
             return None;
         }
-        let days = days_from_civil(year, month, day)?;
+        let days = cached_days_from_civil(year, month, day)?;
         let mut ts_ms = days * 86_400_000
             + i64::from(hour) * 3_600_000
             + i64::from(min) * 60_000
@@ -731,6 +808,28 @@ pub fn parse_leading_timestamp(b: &[u8]) -> Option<(i64, usize)> {
         }
     }
     None
+}
+
+static LAST_YMD_DAYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+fn cached_days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if (1970..=9999).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        let key = ((year as u32) << 9) | (month << 5) | day;
+        let cached = LAST_YMD_DAYS.load(core::sync::atomic::Ordering::Relaxed);
+        if (cached >> 32) as u32 == key {
+            return Some(i64::from(cached as u32 as i32));
+        }
+        let d = days_from_civil(year, month, day)?;
+        if let Ok(d32) = i32::try_from(d) {
+            LAST_YMD_DAYS.store(
+                (u64::from(key) << 32) | u64::from(d32 as u32),
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        return Some(d);
+    }
+    days_from_civil(year, month, day)
 }
 
 fn parse_bsd_syslog_timestamp(b: &[u8]) -> Option<(i64, usize)> {
@@ -931,13 +1030,25 @@ fn extract_plain_severity(cur: &[u8]) -> (Severity, &[u8]) {
     (Severity::Unknown, cur)
 }
 
+static F_PANICKED_AT: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"panicked at"));
+static F_SEGFAULT: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"Segmentation fault"));
+static F_OOM_KILLED: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"Out of memory: Killed process"));
+static F_HTTP_PANIC: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+    std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b"http: panic serving "));
+
 fn infer_implicit_severity(cur: &[u8]) -> Severity {
-    if cur.starts_with(b"thread '") && memchr::memmem::find(cur, b"panicked at").is_some()
+    if cur.len() < 6 {
+        return Severity::Unknown;
+    }
+    if (cur.starts_with(b"thread '") && F_PANICKED_AT.find(cur).is_some())
         || cur.starts_with(b"panic:")
         || cur.starts_with(b"fatal error:")
         || cur.starts_with(b"FATAL:")
-        || memchr::memmem::find(cur, b"Segmentation fault").is_some()
-        || memchr::memmem::find(cur, b"Out of memory: Killed process").is_some()
+        || (cur.len() >= 18 && F_SEGFAULT.find(cur).is_some())
+        || (cur.len() >= 29 && F_OOM_KILLED.find(cur).is_some())
     {
         return Severity::Fatal;
     }
@@ -945,7 +1056,7 @@ fn infer_implicit_severity(cur: &[u8]) -> Severity {
         || cur.starts_with(b"Caused by:")
         || cur.starts_with(b"Error:")
         || cur.starts_with(b"Exception")
-        || memchr::memmem::find(cur, b"http: panic serving ").is_some()
+        || (cur.len() >= 20 && F_HTTP_PANIC.find(cur).is_some())
     {
         return Severity::Error;
     }
@@ -1213,6 +1324,30 @@ fn pino_bunyan_level(n: u16) -> Severity {
     }
 }
 
+#[inline(always)]
+fn find_quote_or_esc(s: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if s.len() >= 16 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let v = _mm_loadu_si128(s.as_ptr() as *const __m128i);
+            let mq = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'"' as i8));
+            let me = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\\' as i8));
+            let mask = _mm_movemask_epi8(_mm_or_si128(mq, me)) as u32;
+            if mask != 0 {
+                return Some(mask.trailing_zeros() as usize);
+            }
+        }
+        return memchr::memchr2(b'"', b'\\', &s[16..]).map(|p| 16 + p);
+    }
+    for (idx, &b) in s.iter().take(16).enumerate() {
+        if b == b'"' || b == b'\\' {
+            return Some(idx);
+        }
+    }
+    if s.len() > 16 { memchr::memchr2(b'"', b'\\', &s[16..]).map(|p| 16 + p) } else { None }
+}
+
 #[inline]
 fn scan_json_bytes_cow(
     buf: &[u8],
@@ -1221,7 +1356,7 @@ fn scan_json_bytes_cow(
     let mut i = start_quote + 1;
     let mut has_esc = false;
     while i < buf.len() {
-        let rel = memchr::memchr2(b'"', b'\\', &buf[i..])?;
+        let rel = find_quote_or_esc(&buf[i..])?;
         let pos = i + rel;
         if buf[pos] == b'"' {
             let body = &buf[start_quote + 1..pos];
@@ -1247,7 +1382,7 @@ fn skip_json_value(buf: &[u8], start: usize) -> Option<usize> {
         b'"' => {
             let mut i = start + 1;
             while i < buf.len() {
-                let rel = memchr::memchr2(b'"', b'\\', &buf[i..])?;
+                let rel = find_quote_or_esc(&buf[i..])?;
                 let pos = i + rel;
                 if buf[pos] == b'"' {
                     return Some(pos + 1);

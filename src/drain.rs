@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    auth::{fast_hash64, mix64},
+    auth::{mix64, rapid_hash64},
     multiline::LogicalEvent,
     simd::{ChunkHazards, ParsedLine, Severity, parse_line, strip_ansi},
     sketch::{Hll10, TimeHistogram, render_sparkline},
@@ -229,11 +229,12 @@ pub struct FirstFailureRecord {
     pub preceding_healthy_events: u64,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DrainState {
     pub clusters: Vec<TemplateCluster>,
     pub(crate) exact_map: HashMap<u64, usize, FxBuildHasher>,
     pub(crate) buckets: HashMap<(u8, u8, u32), Vec<usize>, FxBuildHasher>,
+    pub(crate) sig_cache: [(u64, u32); 64],
     pub timeline: TimeHistogram,
     pub unique_raw_hll: Hll10,
     pub hazards: ChunkHazards,
@@ -247,6 +248,30 @@ pub struct DrainState {
     pub overflow_events: u64,
     pub truncated_stream: bool,
     pub retained_bytes: usize,
+}
+
+impl Default for DrainState {
+    fn default() -> Self {
+        Self {
+            clusters: Vec::new(),
+            exact_map: HashMap::default(),
+            buckets: HashMap::default(),
+            sig_cache: [(0, u32::MAX); 64],
+            timeline: TimeHistogram::default(),
+            unique_raw_hll: Hll10::default(),
+            hazards: ChunkHazards::default(),
+            raw_lf_count: 0,
+            logical_start_lf_delta: 0,
+            total_events: 0,
+            total_lines_in_events: 0,
+            level_counts: [0; 6],
+            first_failure: None,
+            healthy_before_failure: 0,
+            overflow_events: 0,
+            truncated_stream: false,
+            retained_bytes: 0,
+        }
+    }
 }
 
 impl DrainState {
@@ -270,6 +295,7 @@ impl DrainState {
     pub fn rebuild_lookup_tables(&mut self) {
         self.exact_map.clear();
         self.buckets.clear();
+        self.sig_cache = [(0, u32::MAX); 64];
         let mut retained = self
             .first_failure
             .as_ref()
@@ -304,11 +330,37 @@ impl DrainState {
         min_sev: Option<Severity>,
         grep_sub: Option<&str>,
     ) {
+        self.ingest_single_raw_line_ex(
+            line_no,
+            raw_line,
+            ansi_scratch,
+            since_ms,
+            until_ms,
+            min_sev,
+            grep_sub,
+            false,
+        );
+    }
+
+    /// Zero-allocation fast path with optional SIMD-verified pure-ASCII + ANSI-free hint.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_single_raw_line_ex(
+        &mut self,
+        line_no: u64,
+        raw_line: &[u8],
+        ansi_scratch: &mut Vec<u8>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        min_sev: Option<Severity>,
+        grep_sub: Option<&str>,
+        known_clean_ascii: bool,
+    ) {
         let line = raw_line;
         if line.is_empty() {
             return;
         }
-        let clean = strip_ansi(line, ansi_scratch);
+        let clean = if known_clean_ascii { line } else { strip_ansi(line, ansi_scratch) };
         let parsed: ParsedLine<'_> = parse_line(clean);
         if let Some(pat) = grep_sub
             && !crate::multiline::raw_line_matches_grep(clean, &parsed, pat.as_bytes())
@@ -338,6 +390,27 @@ impl DrainState {
                     is_multiline: true,
                     grep_matched: pre_matched,
                 },
+                since_ms,
+                until_ms,
+                min_sev,
+                grep_sub,
+            );
+            return;
+        }
+
+        if known_clean_ascii && parsed.owned_body.is_none() {
+            let b = parsed.body;
+            // SAFETY: `known_clean_ascii` guarantees every byte in `raw_line` (and any subslice `parsed.body`) is `< 0x80`!
+            let clamped = unsafe { core::str::from_utf8_unchecked(&b[..b.len().min(4096)]) };
+            self.ingest_borrowed(
+                line_no,
+                1,
+                parsed.ts_ms,
+                parsed.severity,
+                clamped,
+                None,
+                false,
+                pre_matched,
                 since_ms,
                 until_ms,
                 min_sev,
@@ -452,7 +525,7 @@ impl DrainState {
         self.total_events += 1;
         self.total_lines_in_events += u64::from(line_count);
         self.level_counts[severity as usize] += 1;
-        let body_h = fast_hash64(primary_body.as_bytes());
+        let body_h = rapid_hash64(primary_body.as_bytes());
         self.unique_raw_hll.insert_hash(body_h);
 
         let mut full_text = if is_multiline { clamp_opt_multiline(full_text) } else { None };
@@ -479,11 +552,26 @@ impl DrainState {
             }
         }
 
-        let mut toks_buf = [TokPiece::EMPTY; MAX_TOKENS];
-        let (n_toks, exact_hash) = tokenize_and_hash(severity, primary_body, &mut toks_buf);
-        let toks = &toks_buf[..n_toks];
+        let body_c = if primary_body.len() <= 32_768 {
+            primary_body
+        } else {
+            &primary_body[..crate::multiline::utf8_floor_boundary_pub(primary_body, 32_768)]
+        };
+        let mut toks_buf = [core::mem::MaybeUninit::<TokPiece>::uninit(); MAX_TOKENS];
+        let (toks, exact_hash, _has_vars) = tokenize_and_hash(severity, body_c, &mut toks_buf);
+        let n_toks = toks.len();
 
-        if let Some(&idx) = self.exact_map.get(&exact_hash) {
+        let sig_slot_idx = ((exact_hash ^ (exact_hash >> 32)) as usize) & 63;
+        let sig_slot = self.sig_cache[sig_slot_idx];
+        let found_idx = if sig_slot.1 != u32::MAX && sig_slot.0 == exact_hash {
+            Some(sig_slot.1 as usize)
+        } else {
+            self.exact_map.get(&exact_hash).copied().inspect(|&idx| {
+                self.sig_cache[sig_slot_idx] = (exact_hash, idx as u32);
+            })
+        };
+
+        if let Some(idx) = found_idx {
             let cl = &mut self.clusters[idx];
             cl.count += 1;
             if start_line < cl.first_line {
@@ -509,7 +597,7 @@ impl DrainState {
         }
 
         // Cold path (< 0.01% of lines): Drain bucket similarity lookup or new cluster creation
-        let anchor_h = anchor_piece_hash(toks);
+        let anchor_h = anchor_piece_hash(body_c, toks);
         let bkey = (severity as u8, n_toks as u8, anchor_h);
         if let Some(cand_indices) = self.buckets.get(&bkey) {
             let mut best_match: Option<(usize, usize)> = None;
@@ -519,7 +607,7 @@ impl DrainState {
                     continue;
                 }
                 let (sim_static, total_static) =
-                    similarity_piece_counts(&cl.tokens, &cl.is_var, toks);
+                    similarity_piece_counts(body_c, &cl.tokens, &cl.is_var, toks);
                 if template_similarity_matches(n_toks, sim_static, total_static)
                     && best_match.is_none_or(|(_, prev)| sim_static > prev)
                 {
@@ -529,7 +617,7 @@ impl DrainState {
             if let Some((cidx, _)) = best_match {
                 let cl = &mut self.clusters[cidx];
                 for i in 0..n_toks {
-                    if !toks[i].eq_str(&cl.tokens[i]) {
+                    if !toks[i].eq_str(body_c, &cl.tokens[i]) {
                         cl.tokens[i] = "<*>".to_string();
                         cl.is_var[i] = true;
                     }
@@ -553,6 +641,7 @@ impl DrainState {
                 }
                 if self.exact_map.len() < MAX_EXACT_MAP {
                     self.exact_map.insert(exact_hash, cidx);
+                    self.sig_cache[sig_slot_idx] = (exact_hash, cidx as u32);
                 }
                 self.exact_map.insert(cl.sig_hash, cidx);
                 return;
@@ -567,9 +656,9 @@ impl DrainState {
             return;
         }
 
-        let tokens: Vec<String> = toks.iter().copied().map(TokPiece::into_string).collect();
+        let tokens: Vec<String> = toks.iter().copied().map(|t| t.into_string(body_c)).collect();
         let tok_bytes: usize = tokens.iter().map(|t| t.len() + 24).sum();
-        let is_var: Vec<bool> = toks.iter().map(|t| t.is_var).collect();
+        let is_var: Vec<bool> = toks.iter().map(TokPiece::is_var).collect();
         let sig_hash = compute_cluster_sig_hash(severity, &tokens);
         let sample_body = clamp_sample_body(primary_body);
         let sample_multiline = full_text.filter(|ft| {
@@ -600,10 +689,9 @@ impl DrainState {
         }
         let new_idx = self.clusters.len();
         self.clusters.push(cluster);
-        // Always register canonical `exact_hash` & `sig_hash` for newly created clusters (`<= 1,536`)
-        // so subsequent identical-mask lines hit in `O(1)` even if wildcard aliases filled `MAX_EXACT_MAP`!
         self.exact_map.insert(exact_hash, new_idx);
         self.exact_map.insert(sig_hash, new_idx);
+        self.sig_cache[sig_slot_idx] = (exact_hash, new_idx as u32);
         let bucket_vec = self.buckets.entry(bkey).or_default();
         if bucket_vec.len() < MAX_BUCKET_PROBES * 2 {
             bucket_vec.push(new_idx);
@@ -611,6 +699,7 @@ impl DrainState {
     }
 
     pub fn merge_ordered(&mut self, other: DrainState) {
+        self.sig_cache = [(0, u32::MAX); 64];
         if self.first_failure.is_none() {
             if let Some(mut ff) = other.first_failure {
                 ff.preceding_healthy_events += self.healthy_before_failure;
@@ -765,6 +854,7 @@ impl DrainState {
     pub fn rebuild_indexes(&mut self) {
         self.exact_map.clear();
         self.buckets.clear();
+        self.sig_cache = [(0, u32::MAX); 64];
         for (idx, cl) in self.clusters.iter().enumerate() {
             self.exact_map.insert(cl.sig_hash, idx);
             let bkey = (
@@ -777,166 +867,212 @@ impl DrainState {
     }
 }
 
-/// Zero-heap `Copy` masked token representation (`prefix + mid + ph + suffix`).
+const PH_STRS: [&str; 13] = [
+    "", "<UUID>", "<IP>", "<HEX>", "<NUM>", "<DUR>", "<SIZE>", "<PCT>", "#<NUM>", "<PATH>",
+    "<URL>", "<EMPTY>", "<TS>",
+];
+
+const PH_HASHES: [u64; 13] = [
+    rapid_hash64(b""),
+    rapid_hash64(b"<UUID>"),
+    rapid_hash64(b"<IP>"),
+    rapid_hash64(b"<HEX>"),
+    rapid_hash64(b"<NUM>"),
+    rapid_hash64(b"<DUR>"),
+    rapid_hash64(b"<SIZE>"),
+    rapid_hash64(b"<PCT>"),
+    rapid_hash64(b"#<NUM>"),
+    rapid_hash64(b"<PATH>"),
+    rapid_hash64(b"<URL>"),
+    rapid_hash64(b"<EMPTY>"),
+    rapid_hash64(b"<TS>"),
+];
+
+const PH_UUID: u8 = 1;
+const PH_IP: u8 = 2;
+const PH_HEX: u8 = 3;
+const PH_NUM: u8 = 4;
+const PH_DUR: u8 = 5;
+const PH_SIZE: u8 = 6;
+const PH_PCT: u8 = 7;
+const PH_HASH_NUM: u8 = 8;
+const PH_PATH: u8 = 9;
+const PH_URL: u8 = 10;
+const PH_EMPTY: u8 = 11;
+const PH_TS: u8 = 12;
+
+/// Compact 10-byte zero-heap `Copy` token slice descriptor (`head + PH_STRS[ph_id] + suffix`).
 #[derive(Clone, Copy)]
-struct TokPiece<'a> {
-    prefix: &'a str,
-    mid: &'a str,
-    ph: &'static str,
-    suffix: &'a str,
-    is_var: bool,
+struct TokPiece {
+    t_start: u16,
+    head_end: u16,
+    suf_start: u16,
+    t_end: u16,
+    ph_id: u8,
 }
 
-impl<'a> TokPiece<'a> {
-    const EMPTY: Self = Self { prefix: "", mid: "", ph: "", suffix: "", is_var: false };
-
+impl TokPiece {
     #[inline(always)]
-    fn static_tok(s: &'a str) -> Self {
-        Self { prefix: s, mid: "", ph: "", suffix: "", is_var: false }
+    const fn static_tok(t_start: u16, t_end: u16) -> Self {
+        Self { t_start, head_end: t_end, suf_start: t_end, t_end, ph_id: 0 }
     }
 
     #[inline(always)]
-    fn var_tok(prefix: &'a str, mid: &'a str, ph: &'static str, suffix: &'a str) -> Self {
-        Self { prefix, mid, ph, suffix, is_var: true }
+    const fn var_tok(t_start: u16, head_end: u16, ph_id: u8, suf_start: u16, t_end: u16) -> Self {
+        Self { t_start, head_end, suf_start, t_end, ph_id }
     }
 
     #[inline(always)]
-    fn hash64(&self) -> u64 {
-        if !self.is_var {
-            return fast_token_bytes_hash(self.prefix.as_bytes());
+    fn is_var(&self) -> bool {
+        self.ph_id != 0
+    }
+
+    #[inline(always)]
+    fn hash64(&self, body: &[u8]) -> u64 {
+        if self.ph_id == 0 {
+            return fast_token_bytes_hash(&body[self.t_start as usize..self.head_end as usize]);
         }
-        let p0 = self.prefix.as_bytes();
-        let p1 = self.mid.as_bytes();
-        let p2 = self.ph.as_bytes();
-        let p3 = self.suffix.as_bytes();
-        let total = p0.len() + p1.len() + p2.len() + p3.len();
+        if self.t_start == self.head_end && self.suf_start == self.t_end {
+            return PH_HASHES[self.ph_id as usize];
+        }
+        let p0 = &body[self.t_start as usize..self.head_end as usize];
+        let p1 = PH_STRS[self.ph_id as usize].as_bytes();
+        let p2 = &body[self.suf_start as usize..self.t_end as usize];
+        let total = p0.len() + p1.len() + p2.len();
         if total <= 64 {
-            let mut stack = [0u8; 64];
-            let mut off = 0usize;
-            for part in [p0, p1, p2, p3] {
-                stack[off..off + part.len()].copy_from_slice(part);
-                off += part.len();
-            }
-            return fast_token_bytes_hash(&stack[..total]);
-        }
-        // Fallback exact streaming `fast_token_bytes_hash` for > 64-byte tokens
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (total as u64);
-        let mut rem_buf = [0u8; 8];
-        let mut rem_len = 0usize;
-        for part in [p0, p1, p2, p3] {
-            for &b in part {
-                rem_buf[rem_len] = b;
-                rem_len += 1;
-                if rem_len == 8 {
-                    let w = u64::from_le_bytes(rem_buf);
-                    h = (h ^ w).wrapping_mul(0x9e37_79b1_85eb_ca87);
-                    rem_len = 0;
-                }
+            let mut stack = [core::mem::MaybeUninit::<u8>::uninit(); 64];
+            unsafe {
+                let dst = stack.as_mut_ptr() as *mut u8;
+                core::ptr::copy_nonoverlapping(p0.as_ptr(), dst, p0.len());
+                core::ptr::copy_nonoverlapping(p1.as_ptr(), dst.add(p0.len()), p1.len());
+                core::ptr::copy_nonoverlapping(p2.as_ptr(), dst.add(p0.len() + p1.len()), p2.len());
+                return fast_token_bytes_hash(core::slice::from_raw_parts(dst, total));
             }
         }
-        for &b in &rem_buf[..rem_len] {
-            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
-        }
-        mix64(h)
+        let mut assembled = Vec::with_capacity(total);
+        assembled.extend_from_slice(p0);
+        assembled.extend_from_slice(p1);
+        assembled.extend_from_slice(p2);
+        fast_token_bytes_hash(&assembled)
     }
 
-    fn eq_str(&self, other: &str) -> bool {
-        if !self.is_var {
-            return self.prefix == other;
+    fn eq_str(&self, body: &str, other: &str) -> bool {
+        let b = body.as_bytes();
+        if self.ph_id == 0 {
+            return &b[self.t_start as usize..self.head_end as usize] == other.as_bytes();
         }
-        let total = self.prefix.len() + self.mid.len() + self.ph.len() + self.suffix.len();
+        let p0 = &b[self.t_start as usize..self.head_end as usize];
+        let p1 = PH_STRS[self.ph_id as usize].as_bytes();
+        let p2 = &b[self.suf_start as usize..self.t_end as usize];
+        let total = p0.len() + p1.len() + p2.len();
         if other.len() != total {
             return false;
         }
         let ob = other.as_bytes();
-        let p1 = self.prefix.len();
-        let p2 = p1 + self.mid.len();
-        let p3 = p2 + self.ph.len();
-        &ob[..p1] == self.prefix.as_bytes()
-            && &ob[p1..p2] == self.mid.as_bytes()
-            && &ob[p2..p3] == self.ph.as_bytes()
-            && &ob[p3..] == self.suffix.as_bytes()
+        &ob[..p0.len()] == p0
+            && &ob[p0.len()..p0.len() + p1.len()] == p1
+            && &ob[p0.len() + p1.len()..] == p2
     }
 
-    fn into_string(self) -> String {
-        if !self.is_var {
-            return self.prefix.to_string();
+    fn into_string(self, body: &str) -> String {
+        if self.ph_id == 0 {
+            return body[self.t_start as usize..self.head_end as usize].to_string();
         }
-        let mut s = String::with_capacity(
-            self.prefix.len() + self.mid.len() + self.ph.len() + self.suffix.len(),
-        );
-        s.push_str(self.prefix);
-        s.push_str(self.mid);
-        s.push_str(self.ph);
-        s.push_str(self.suffix);
+        let h = &body[self.t_start as usize..self.head_end as usize];
+        let ph = PH_STRS[self.ph_id as usize];
+        let suf = &body[self.suf_start as usize..self.t_end as usize];
+        let mut s = String::with_capacity(h.len() + ph.len() + suf.len());
+        s.push_str(h);
+        s.push_str(ph);
+        s.push_str(suf);
         s
     }
 }
 
 #[inline(always)]
 fn fast_token_bytes_hash(b: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (b.len() as u64);
-    let mut i = 0usize;
-    while i + 8 <= b.len() {
-        let w = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
-        h = (h ^ w).wrapping_mul(0x9e37_79b1_85eb_ca87);
-        i += 8;
-    }
-    while i < b.len() {
-        h = (h ^ u64::from(b[i])).wrapping_mul(0x1000_0000_01b3);
-        i += 1;
-    }
-    mix64(h)
+    rapid_hash64(b)
 }
 
 #[inline]
-fn tokenize_and_hash<'a>(
+fn tokenize_and_hash<'b>(
     sev: Severity,
-    body: &'a str,
-    out: &mut [TokPiece<'a>; MAX_TOKENS],
-) -> (usize, u64) {
+    body: &str,
+    out: &'b mut [core::mem::MaybeUninit<TokPiece>; MAX_TOKENS],
+) -> (&'b [TokPiece], u64, bool) {
     let mut n = 0usize;
     let bytes = body.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut h = (sev as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut has_vars = false;
+    let is_json = bytes.first() == Some(&b'{');
     while i < len && n < MAX_TOKENS {
-        while i < len && bytes[i].is_ascii_whitespace() {
+        while i < len && (bytes[i].is_ascii_whitespace() || (is_json && bytes[i] == b',')) {
             i += 1;
         }
         if i >= len {
             break;
         }
         let start = i;
+        let b0 = bytes[i];
+        let mut non_alpha = !b0.is_ascii_alphabetic();
+        let mut in_q = b0 == b'"';
+        let mut esc = false;
+        let mut first_eq = if b0 == b'=' || (is_json && b0 == b':') { 0u16 } else { u16::MAX };
         i += 1;
-        while i < len && !bytes[i].is_ascii_whitespace() {
+        while i < len {
+            let b = bytes[i];
+            if is_json {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' && in_q {
+                    esc = true;
+                } else if b == b'"' {
+                    in_q = !in_q;
+                } else if !in_q && (b.is_ascii_whitespace() || b == b',') {
+                    break;
+                }
+            } else if b.is_ascii_whitespace() {
+                break;
+            }
+            non_alpha |= !b.is_ascii_alphabetic();
+            if (b == b'=' || (is_json && !in_q && b == b':')) && first_eq == u16::MAX {
+                first_eq = (i - start) as u16;
+            }
             i += 1;
         }
-        out[n] = classify_token_piece(&body[start..i]);
+        let piece = if !non_alpha {
+            TokPiece::static_tok(start as u16, i as u16)
+        } else {
+            classify_token_piece_with_eq(bytes, start, i, first_eq)
+        };
+        has_vars |= piece.ph_id != 0;
+        h = (h ^ piece.hash64(bytes)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        out[n].write(piece);
         n += 1;
     }
     if n == 0 {
-        out[0] = TokPiece::var_tok("", "", "<EMPTY>", "");
+        let empty_p = TokPiece::var_tok(0, 0, PH_EMPTY, 0, 0);
+        h = (h ^ PH_HASHES[PH_EMPTY as usize]).wrapping_mul(0x9e37_79b1_85eb_ca87);
+        out[0].write(empty_p);
         n = 1;
+        has_vars = true;
     }
-    let mut h = mix64((sev as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (n as u64));
-    for t in &out[..n] {
-        h = (h ^ t.hash64()).wrapping_mul(0x9e37_79b1_85eb_ca87);
-    }
-    (n, mix64(h))
+    let init_slice = unsafe { core::slice::from_raw_parts(out.as_ptr() as *const TokPiece, n) };
+    (init_slice, mix64(h ^ (n as u64)), has_vars)
 }
 
 #[inline]
-fn classify_token_piece(raw: &str) -> TokPiece<'_> {
-    let bytes = raw.as_bytes();
-    // Ultra-fast path for plain ASCII words (`worker`, `completed`, `request`, `INFO`):
-    // no leading/trailing punctuation, no digits, no `=`, no `/`, no `#`!
-    if let Some(&b0) = bytes.first()
-        && b0.is_ascii_alphabetic()
-        && bytes[bytes.len() - 1].is_ascii_alphabetic()
-        && bytes.iter().all(u8::is_ascii_alphabetic)
-    {
-        return TokPiece::static_tok(raw);
-    }
+fn classify_token_piece_with_eq(
+    body: &[u8],
+    tok_start: usize,
+    tok_end: usize,
+    first_eq_rel: u16,
+) -> TokPiece {
+    let bytes = &body[tok_start..tok_end];
+    let ts = tok_start as u16;
+    let te = tok_end as u16;
     let mut l = 0usize;
     while l < bytes.len() && matches!(bytes[l], b'[' | b'(' | b'"' | b'\'' | b'{') {
         l += 1;
@@ -945,59 +1081,82 @@ fn classify_token_piece(raw: &str) -> TokPiece<'_> {
     while r > l && matches!(bytes[r - 1], b']' | b')' | b',' | b';' | b'"' | b'\'' | b'}') {
         r -= 1;
     }
-    let prefix = &raw[..l];
-    let core = &raw[l..r];
-    let suffix = &raw[r..];
-
-    if core.is_empty() {
-        return TokPiece::static_tok(raw);
+    let core = &bytes[l..r];
+    if core.is_empty() || core.iter().all(u8::is_ascii_alphabetic) {
+        return TokPiece::static_tok(ts, te);
     }
+    let suf_s = (tok_start + r) as u16;
 
-    // Fast path: pure lowercase/uppercase ASCII alphabetic word (`retry`, `in`, `[shard`, `processed`)!
-    if core.as_bytes().iter().all(u8::is_ascii_alphabetic) {
-        return TokPiece::static_tok(raw);
-    }
-
-    // `key=value` (`batch=1001`, `latency=14ms`, `id="deadbeef01"`)
-    if let Some(eq) = memchr::memchr(b'=', core.as_bytes())
-        && (1..=28).contains(&eq)
-        && core.as_bytes()[..eq]
+    // `key=value` (`batch=1001`, `latency=14ms`, `id="deadbeef01"`) — zero `memchr` calls!
+    let first_eq_usize = first_eq_rel as usize;
+    if first_eq_rel != u16::MAX
+        && first_eq_usize > l
+        && first_eq_usize < r
+        && (first_eq_usize - l) <= 28
+        && core[..first_eq_usize - l]
             .iter()
-            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b'"'))
     {
-        let key_eq = &core[..=eq];
-        let val = core[eq + 1..].trim_matches('"');
-        if let Some(ph) = classify_dynamic_atom(val) {
-            return TokPiece::var_tok(prefix, key_eq, ph, suffix);
+        let eq = first_eq_usize - l;
+        let mut v_l = eq + 1;
+        let mut v_r = core.len();
+        while v_l < v_r && core[v_l] == b'"' {
+            v_l += 1;
+        }
+        while v_r > v_l && core[v_r - 1] == b'"' {
+            v_r -= 1;
+        }
+        let val = &core[v_l..v_r];
+        if let Some(ph_id) = classify_dynamic_atom(val) {
+            return TokPiece::var_tok(ts, (tok_start + l + eq + 1) as u16, ph_id, suf_s, te);
+        }
+        if val.last().is_some_and(u8::is_ascii_digit) {
+            let mut k = val.len() - 1;
+            while k > 0 && val[k].is_ascii_digit() {
+                k -= 1;
+            }
+            if k > 0 && matches!(val[k], b'-' | b'_' | b'#') {
+                return TokPiece::var_tok(
+                    ts,
+                    (tok_start + l + v_l + k + 1) as u16,
+                    PH_NUM,
+                    (tok_start + l + v_r) as u16,
+                    te,
+                );
+            }
         }
     }
 
-    if let Some(ph) = classify_dynamic_atom(core) {
-        return TokPiece::var_tok(prefix, "", ph, suffix);
+    if let Some(ph_id) = classify_dynamic_atom(core) {
+        return TokPiece::var_tok(ts, (tok_start + l) as u16, ph_id, suf_s, te);
     }
 
     // `worker-19` / `req_98123` / `task#42`
-    if let Some(sep_pos) = core.rfind(['-', '_', '#'])
-        && sep_pos > 0
-        && sep_pos + 1 < core.len()
-        && core.as_bytes()[sep_pos + 1..].iter().all(u8::is_ascii_digit)
-    {
-        return TokPiece::var_tok(prefix, &core[..=sep_pos], "<NUM>", suffix);
+    if core.last().is_some_and(u8::is_ascii_digit) {
+        let mut k = core.len() - 1;
+        while k > 0 && core[k].is_ascii_digit() {
+            k -= 1;
+        }
+        if k > 0 && matches!(core[k], b'-' | b'_' | b'#') {
+            return TokPiece::var_tok(ts, (tok_start + l + k + 1) as u16, PH_NUM, suf_s, te);
+        }
     }
 
-    TokPiece::static_tok(raw)
+    TokPiece::static_tok(ts, te)
 }
 
 #[inline]
-fn classify_dynamic_atom(s: &str) -> Option<&'static str> {
-    let b = s.as_bytes();
+fn classify_dynamic_atom(b: &[u8]) -> Option<u8> {
     if b.is_empty() {
         return None;
     }
 
     let b0 = b[0];
-    // Fast digit-leading check (`<NUM>`, `<DUR>`, `<SIZE>`, `<IP>`, `<UUID>`, `<HEX>`)
     if b0.is_ascii_digit() || matches!(b0, b'+' | b'-') {
+        // Ultra-fast short integer path (`200`, `42`, `100042` — 1..=6 digits)
+        if b0.is_ascii_digit() && b.len() <= 6 && b.iter().all(u8::is_ascii_digit) {
+            return Some(PH_NUM);
+        }
         if b.len() == 36
             && b[8] == b'-'
             && b[13] == b'-'
@@ -1007,55 +1166,72 @@ fn classify_dynamic_atom(s: &str) -> Option<&'static str> {
                 .enumerate()
                 .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
         {
-            return Some("<UUID>");
+            return Some(PH_UUID);
         }
-        if b0.is_ascii_digit() && is_ipv4_like(b) {
-            return Some("<IP>");
+        if b0.is_ascii_digit()
+            && (10..=35).contains(&b.len())
+            && b[4] == b'-'
+            && b[7] == b'-'
+            && b[..4].iter().all(u8::is_ascii_digit)
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return Some(PH_TS);
+        }
+        if b0.is_ascii_digit()
+            && b.len() >= 7
+            && (b[1] == b'.' || b[2] == b'.' || b[3] == b'.')
+            && is_ipv4_like(b)
+        {
+            return Some(PH_IP);
         }
         if (b.starts_with(b"0x") || b.starts_with(b"0X"))
             && b.len() >= 3
             && b[2..].iter().all(u8::is_ascii_hexdigit)
         {
-            return Some("<HEX>");
+            return Some(PH_HEX);
         }
         let num_prefix = count_numeric_prefix(b);
         if num_prefix > 0 {
             if num_prefix == b.len() {
-                return Some("<NUM>");
+                return Some(PH_NUM);
             }
-            let unit = &s[num_prefix..];
+            let unit = &b[num_prefix..];
             if matches!(
                 unit,
-                "ns" | "us"
-                    | "µs"
-                    | "ms"
-                    | "s"
-                    | "sec"
-                    | "secs"
-                    | "m"
-                    | "min"
-                    | "mins"
-                    | "h"
-                    | "hr"
+                b"ns"
+                    | b"us"
+                    | b"\xc2\xb5s"
+                    | b"ms"
+                    | b"s"
+                    | b"sec"
+                    | b"secs"
+                    | b"m"
+                    | b"min"
+                    | b"mins"
+                    | b"h"
+                    | b"hr"
             ) {
-                return Some("<DUR>");
+                return Some(PH_DUR);
             }
             if matches!(
                 unit,
-                "B" | "KB"
-                    | "KiB"
-                    | "MB"
-                    | "MiB"
-                    | "GB"
-                    | "GiB"
-                    | "TB"
-                    | "TiB"
-                    | "kb"
-                    | "mb"
-                    | "gb"
-                    | "%"
+                b"B" | b"KB"
+                    | b"KiB"
+                    | b"MB"
+                    | b"MiB"
+                    | b"GB"
+                    | b"GiB"
+                    | b"TB"
+                    | b"TiB"
+                    | b"kb"
+                    | b"mb"
+                    | b"gb"
             ) {
-                return Some(if unit == "%" { "<PCT>" } else { "<SIZE>" });
+                return Some(PH_SIZE);
+            }
+            if unit == b"%" {
+                return Some(PH_PCT);
             }
         }
     }
@@ -1069,7 +1245,7 @@ fn classify_dynamic_atom(s: &str) -> Option<&'static str> {
             .enumerate()
             .all(|(i, &c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
     {
-        return Some("<UUID>");
+        return Some(PH_UUID);
     }
 
     if b.len() >= 8
@@ -1077,28 +1253,28 @@ fn classify_dynamic_atom(s: &str) -> Option<&'static str> {
         && b.iter().any(u8::is_ascii_digit)
         && b.iter().any(u8::is_ascii_alphabetic)
     {
-        return Some("<HEX>");
+        return Some(PH_HEX);
     }
 
     if b0 == b'#' && b.len() >= 2 && b[1..].iter().all(u8::is_ascii_digit) {
-        return Some("#<NUM>");
+        return Some(PH_HASH_NUM);
     }
 
     if (b0 == b'/' && b.len() >= 4 && memchr::memchr(b'/', &b[1..]).is_some())
         || (b.len() >= 4 && b[1] == b':' && b[2] == b'\\')
     {
-        return Some("<PATH>");
+        return Some(PH_PATH);
     }
 
     if matches!(b0, b'h' | b'w' | b'p' | b'r')
-        && (s.starts_with("http://")
-            || s.starts_with("https://")
-            || s.starts_with("ws://")
-            || s.starts_with("wss://")
-            || s.starts_with("postgres://")
-            || s.starts_with("redis://"))
+        && (b.starts_with(b"http://")
+            || b.starts_with(b"https://")
+            || b.starts_with(b"ws://")
+            || b.starts_with(b"wss://")
+            || b.starts_with(b"postgres://")
+            || b.starts_with(b"redis://"))
     {
-        return Some("<URL>");
+        return Some(PH_URL);
     }
 
     None
@@ -1152,17 +1328,18 @@ fn is_ipv4_like(b: &[u8]) -> bool {
 }
 
 pub fn compute_cluster_sig_hash(sev: Severity, tokens: &[String]) -> u64 {
-    let mut h = mix64((sev as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (tokens.len() as u64));
+    let mut h = (sev as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     for t in tokens {
         h = (h ^ fast_token_bytes_hash(t.as_bytes())).wrapping_mul(0x9e37_79b1_85eb_ca87);
     }
-    mix64(h)
+    mix64(h ^ (tokens.len() as u64))
 }
 
-fn anchor_piece_hash(toks: &[TokPiece<'_>]) -> u32 {
+fn anchor_piece_hash(body: &str, toks: &[TokPiece]) -> u32 {
+    let b = body.as_bytes();
     for t in toks {
-        if !t.is_var {
-            return fast_token_bytes_hash(t.prefix.as_bytes()) as u32;
+        if !t.is_var() {
+            return fast_token_bytes_hash(&b[t.t_start as usize..t.head_end as usize]) as u32;
         }
     }
     0
@@ -1178,16 +1355,18 @@ fn anchor_string_hash(tokens: &[String], is_var: &[bool]) -> u32 {
 }
 
 fn similarity_piece_counts(
+    body: &str,
     cl_toks: &[String],
     cl_var: &[bool],
-    ev_toks: &[TokPiece<'_>],
+    ev_toks: &[TokPiece],
 ) -> (usize, usize) {
     let mut same_static = 0usize;
     let mut total_static = 0usize;
     for i in 0..cl_toks.len() {
-        if !cl_var[i] || !ev_toks[i].is_var {
+        let ev_v = ev_toks[i].is_var();
+        if !cl_var[i] || !ev_v {
             total_static += 1;
-            if !cl_var[i] && !ev_toks[i].is_var && ev_toks[i].eq_str(&cl_toks[i]) {
+            if !cl_var[i] && !ev_v && ev_toks[i].eq_str(body, &cl_toks[i]) {
                 same_static += 1;
             }
         }

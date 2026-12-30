@@ -20,7 +20,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 8] = b"ZLOGIDX1";
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const HEAD_PROBE_CAP: usize = 64 * 1024;
 const ANCHOR_PROBE_CAP: usize = 4 * 1024;
 const DEFAULT_MAX_CACHE_MB: u64 = 512;
@@ -542,6 +542,7 @@ fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
         overflow_events,
         truncated_stream,
         retained_bytes: 0,
+        ..DrainState::default()
     };
     st.rebuild_lookup_tables();
     Some(st)

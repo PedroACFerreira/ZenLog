@@ -12,5 +12,5 @@
   <text x="100" y="454" font-family="JetBrains Mono, ui-monospace, monospace" font-size="23" xml:space="preserve"><tspan fill="#9198A1" font-weight="400">  |1:     at SessionCache.set (/srv/api/cache.js:57:13)</tspan></text>
   <text x="100" y="488" font-family="JetBrains Mono, ui-monospace, monospace" font-size="23" xml:space="preserve"><tspan fill="#E6EDF3" font-weight="400">   T2       5x FATAL  JavaScript heap out of memory</tspan></text>
   <text x="100" y="522" font-family="JetBrains Mono, ui-monospace, monospace" font-size="23" xml:space="preserve"><tspan fill="#9198A1" font-weight="400">   T4   20868x WARN   redis ETIMEDOUT, retry &lt;*&gt; in &lt;DUR&gt;</tspan></text>
-  <text x="72" y="594" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="24" font-weight="400" fill="#9198A1">Up to 22x faster than lnav on a cold log. About 5 MiB of RAM, even at 1 GiB. One static binary.</text>
+  <text x="72" y="594" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="24" font-weight="400" fill="#9198A1">Up to 22x faster than lnav, 9.8x vs jaq. About 3.2 MiB RAM, even at 1 GiB. One static binary.</text>
 </svg>

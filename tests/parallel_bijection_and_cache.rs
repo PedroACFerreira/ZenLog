@@ -50,6 +50,66 @@ fn parallel_pread_matches_sequential_across_chunk_boundary_tracebacks() {
         seq.first_failure.as_ref().map(|x| x.line_no)
     );
     assert_eq!(par.state.raw_lf_count, seq.raw_lf_count);
+    assert_eq!(par.state.hazards, seq.hazards);
+
+    // Exact canonical template multiset + line-span + sig_hash bijection (`[Atlas rb:783]`)
+    let mut par_tmpls: Vec<_> = par
+        .state
+        .clusters
+        .iter()
+        .map(|c| (c.severity, c.tokens.clone(), c.count, c.first_line, c.last_line, c.sig_hash))
+        .collect();
+    let mut seq_tmpls: Vec<_> = seq
+        .clusters
+        .iter()
+        .map(|c| (c.severity, c.tokens.clone(), c.count, c.first_line, c.last_line, c.sig_hash))
+        .collect();
+    par_tmpls.sort();
+    seq_tmpls.sort();
+    assert_eq!(
+        par_tmpls, seq_tmpls,
+        "parallel pread templates must match sequential streaming 1:1"
+    );
+}
+
+#[test]
+fn parallel_directory_scan_matches_single_thread_across_shards() {
+    let scratch = TestScratchDir::new("dir_bijection");
+    let dir = scratch.path().join("logs");
+    fs::create_dir_all(&dir).unwrap();
+    for s in 0..8u32 {
+        let mut content = String::new();
+        for i in 0..300u32 {
+            if s == 3 && i == 150 {
+                content.push_str(
+                    "2026-12-30T10:05:00.000Z ERROR shard failure on conn=42\n  at db::exec (db.rs:88)\n",
+                );
+            } else {
+                content.push_str(&format!(
+                    "2026-12-30T10:00:{:02}.100Z INFO worker-{s} batch={i} latency=12ms\n",
+                    i % 60
+                ));
+            }
+        }
+        fs::write(dir.join(format!("app-{s:02}.log")), content).unwrap();
+    }
+
+    let par = scan_target_path(
+        &dir,
+        &ScanFilter { use_cache: false, max_threads: 8, ..Default::default() },
+    )
+    .unwrap();
+    let seq = scan_target_path(
+        &dir,
+        &ScanFilter { use_cache: false, max_threads: 1, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(par.bytes_total, seq.bytes_total);
+    assert_eq!(par.state.total_events, seq.state.total_events);
+    assert_eq!(
+        par.state.first_failure.as_ref().map(|f| f.line_no),
+        seq.state.first_failure.as_ref().map(|f| f.line_no)
+    );
 }
 
 #[test]

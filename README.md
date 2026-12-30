@@ -18,15 +18,15 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
-    <img alt="Time to work through a whole log. 10 MiB: zlog 8.69 ms, lnav 194.0 ms, up to 22x faster. 100 MiB: zlog 77.0 ms, lnav 1,224.6 ms, 16x faster. 1 GiB log already opened once: 0.39 ms on the repeat run against 831.4 ms on the first, up to 2,130x faster. Memory stays near 5 MiB throughout." src="assets/brand/bench-hero-light.svg" width="760">
+    <img alt="ZenLog benchmarks: 256 MiB service log in 374.0 ms vs 618.4 ms for gawk and 1,250.1 ms for lnav; 128 MiB JSONL log in 154.7 ms vs 1,031.8 ms for jq and 1,509.7 ms for jaq; 1 GiB tailed log in 0.39 ms from checkpoint vs 357.5 ms cold, using about 3.2 MiB of RAM throughout." src="assets/brand/bench-hero-light.svg" width="760">
   </picture>
 </p>
 
 When a service falls over, the line that explains it is usually buried under thousands of retries. `zlog` reads the whole log, folds the repeated lines together, keeps stack traces in one piece, and shows what broke first. The output is short enough to read at a glance or to hand to a coding agent.
 
 - **The first failure, not the last.** `tail` shows the retry storm at the end. `zlog` points to the line where a healthy log turned bad.
-- **Fast, and light on memory.** Up to 22x faster than `lnav` on a cold log, using about 5 MiB of RAM whether the log is 10 MiB or 1 GiB.
-- **Nearly instant the second time.** `zlog` remembers where it stopped and reads only what was added. That is up to 2,130x faster on tailed logs.
+- **Fast, and light on memory.** Up to 22x faster than `lnav` on cold logs and up to 9.8x faster than `jaq` on JSONL, using about 3 to 5 MiB of RAM whether the log is 10 MiB or 1 GiB.
+- **Nearly instant the second time.** `zlog` remembers where it stopped and reads only what was added. That is up to 3,000x faster on tailed logs.
 
 This is a real digest of a 50,000-line Node log, cut to the lines that matter:
 
@@ -113,14 +113,16 @@ zlog --bench service.log
 
 ## Benchmarks
 
-| Log | Run | `zlog` | `lnav -n` | Speedup | `zlog` RAM | `lnav` RAM |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| 10 MiB service log | first | **8.69 ms** | 194.01 ms | **22.3x** | 4.95 MiB | 37.26 MiB |
-| 100 MiB service log | first | **76.96 ms** | 1,224.6 ms | **15.9x** | 5.12 MiB | 80.83 MiB |
-| 1 GiB production log | first | **831.4 ms** | not measured | | 5.07 MiB | |
-| 1 GiB production log | repeat | **0.39 ms** | not measured | **2,130x** over the first run | 3.50 MiB | |
+| Workload | `zlog` | Competitor | Speedup | `zlog` RAM | Competitor RAM |
+| :--- | ---: | :--- | ---: | ---: | ---: |
+| 256 MiB log + stack traces (cold) | **374.0 ms** | `lnav -n -q` 1,250.1 ms | **3.34x** | **3.27 MiB** | 139.18 MiB |
+| 256 MiB log + stack traces (cold) | **374.0 ms** | `gawk` 618.4 ms (counts only) | **1.65x** | **3.27 MiB** | 4.86 MiB |
+| 128 MiB structured JSONL (cold) | **154.7 ms** (37.2 ms idle) | `jq` 1,031.8 ms / `jaq` 1,509.7 ms | **6.7x / 9.8x** | **3.18 MiB** | 3.98 / 135.8 MiB |
+| 64 MiB `.log.gz` (`7.4 MiB`) | **285.5 ms** | `lnav -n -q` 333.9 ms | **1.17x** | **3.13 MiB** | 63.46 MiB |
+| 1 GiB production log (cold, idle) | **357.5 ms** (`2.8 GiB/s`) | — | — | **3.13–5.07 MiB** | — |
+| 1 GiB production log (repeat) | **0.39–0.48 ms** | `lnav -n -q` > 1,200 ms | **up to 3,000x** | **3.18 MiB** | > 130 MiB |
 
-`hyperfine` medians on an AMD Ryzen 9 9950X3D running Fedora Linux. `lnav` is a full interactive log viewer, so it does different work: treat this as the time to get through a file, not a verdict on `lnav`. The method, and how to repeat it, are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+`hyperfine 2.0` medians on an AMD Ryzen 9 9950X3D running Fedora Linux. `lnav` is a full interactive log viewer, `jq`/`jaq` are general JSON processors, and `DuckDB` (`111.0 ms` in `207.7 MiB` RAM across 32 threads for a simple `GROUP BY level`) is a SQL engine: treat this as the time and memory to get a root-cause digest from a file. Full CPU, instruction, and competitor tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## How it works
 

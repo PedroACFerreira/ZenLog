@@ -859,3 +859,156 @@ fn round6_go_panics_overlong_jsonl_parity_around_rss_and_extreme_ts() {
         assert_eq!(f_out.state.total_events, s_out.total_events);
     }
 }
+
+#[test]
+fn simd_drain_ansi_seam_audit_regressions() {
+    let scratch = TestScratchDir::new("zlog_simd_drain_ansi_audit");
+    let mut abuf = Vec::new();
+
+    // 1. 2-token Drain similarity parity + long IPv4 connection endpoint masking (`> 21` bytes)
+    let mut st = zenlog::drain::DrainState::new();
+    st.ingest_single_raw_line(
+        1,
+        b"2026-12-30T00:00:01Z ERROR connect 127.0.0.1",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    st.ingest_single_raw_line(
+        2,
+        b"2026-12-30T00:00:02Z ERROR connect 8080",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(st.clusters.len(), 1, "connect <IP> + connect <NUM> must merge into connect <*>");
+
+    let mut st2 = zenlog::drain::DrainState::new();
+    st2.ingest_single_raw_line(
+        1,
+        b"2026-12-30T00:00:01Z ERROR connect 127.0.0.1",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    st2.ingest_single_raw_line(
+        2,
+        b"2026-12-30T00:00:02Z ERROR connect db-primary",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(st2.clusters.len(), 2, "connect <IP> + connect static-host must remain distinct");
+
+    let mut st_ip = zenlog::drain::DrainState::new();
+    st_ip.ingest_single_raw_line(
+        1,
+        b"2026-12-30T00:00:01Z WARN peer 10.0.5.7:20005->10.0.0.2:443 reset",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    st_ip.ingest_single_raw_line(
+        2,
+        b"2026-12-30T00:00:02Z WARN peer 192.168.1.9:51234->10.0.0.9:8443 reset",
+        &mut abuf,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(st_ip.clusters.len(), 1, "28-byte IPv4 arrow pairs must mask as <IP>");
+    assert_eq!(st_ip.clusters[0].tokens[1], "<IP>");
+
+    // 2. ANSI-wrapped Go panic bridging blank line identically in parallel (>= 1.3 MiB) and streaming
+    let mut ansi_go = Vec::with_capacity(1_400_000);
+    while ansi_go.len() < 1_300_000 {
+        ansi_go.extend_from_slice(b"2026-12-30T01:00:00Z INFO steady heartbeat ok\n");
+    }
+    ansi_go.extend_from_slice(
+        b"panic: runtime error: invalid memory address\n\x1b[31m[signal SIGSEGV: segmentation violation code=0x1]\x1b[0m\n\ngoroutine 1 [running]:\nmain.crash()\n\t/app/main.go:42 +0x1a\n",
+    );
+    let p_go = scratch.path().join("ansi_go.log");
+    fs::write(&p_go, &ansi_go).unwrap();
+    let f_go = scan_target_path(
+        &p_go,
+        &ScanFilter { use_cache: false, max_threads: 4, ..Default::default() },
+    )
+    .unwrap();
+    let mut c_go = std::io::Cursor::new(&ansi_go);
+    let (s_go, _) = zenlog::stream::scan_reader_streaming(&mut c_go, 0, &ScanFilter::default());
+    assert_eq!(f_go.state.total_events, s_go.total_events);
+    assert_eq!(f_go.state.total_lines_in_events, s_go.total_lines_in_events);
+
+    // 3. UTF-8 invalid-sequence seam homomorphism across arbitrary chunk splits
+    for sample in [&b"ok \xE2\xA0A\n"[..], &b"ok \xED\xA0\x80A\n"[..], &b"ok \xF0\x9F\x98A\n"[..]] {
+        let (whole, _, _) =
+            zenlog::simd::scan_chunk_hazards_with_seam_flags(sample, 0, &[], false, false);
+        for split in 1..sample.len() {
+            let left = &sample[..split];
+            let right = &sample[split..];
+            let (h1, (rem, rlen), _) =
+                zenlog::simd::scan_chunk_hazards_with_seam_flags(left, 0, &[], true, false);
+            let (h2, _, _) = zenlog::simd::scan_chunk_hazards_with_seam_flags(
+                right,
+                split as u64,
+                &rem[..rlen],
+                false,
+                left.last() == Some(&b'\r'),
+            );
+            assert_eq!(
+                h1.invalid_utf8_count + h2.invalid_utf8_count,
+                whole.invalid_utf8_count,
+                "UTF-8 seam split at {split} for {sample:?} must match unchunked error count"
+            );
+        }
+    }
+
+    // 4. 68 KiB lookbehind preserves both 32,750B panic seed AND 95-line CRLF span across 256 KiB seam!
+    let off = 256 * 1024usize;
+    let look = off - 68 * 1024;
+    let mut crlf_lb = Vec::with_capacity(1_500_000);
+    while crlf_lb.len() + 48 < look - 10 {
+        crlf_lb.extend_from_slice(b"2026-12-30T01:00:00Z INFO steady\n");
+    }
+    let rem_pad = (look - 10).saturating_sub(crlf_lb.len() + 1);
+    crlf_lb.extend(core::iter::repeat_n(b'a', rem_pad));
+    crlf_lb.push(b'\n');
+    let mut panic_ln = b"thread 'main' panicked at src/a.rs:1 ".to_vec();
+    panic_ln.extend(core::iter::repeat_n(b'q', 32_750 - panic_ln.len() - 2));
+    panic_ln.extend_from_slice(b":\n");
+    crlf_lb.extend_from_slice(&panic_ln);
+    crlf_lb.extend_from_slice(b"boom\r\n");
+    while crlf_lb.len() + 360 < off - 6 {
+        let mut fl = vec![b'\t'];
+        fl.extend(core::iter::repeat_n(b'c', 350));
+        fl.extend_from_slice(b"\r\n");
+        crlf_lb.extend_from_slice(&fl);
+    }
+    for _ in 0..6 {
+        crlf_lb.extend_from_slice(b"\tx\r\n");
+    }
+    while crlf_lb.len() < 1_400_000 {
+        crlf_lb.extend_from_slice(b"2026-12-30T01:00:00Z INFO tail\n");
+    }
+    let p_crlf = scratch.path().join("crlf_lookbehind68k.log");
+    fs::write(&p_crlf, &crlf_lb).unwrap();
+    let f_crlf = scan_target_path(
+        &p_crlf,
+        &ScanFilter { use_cache: false, max_threads: 4, ..Default::default() },
+    )
+    .unwrap();
+    let mut c_crlf = std::io::Cursor::new(&crlf_lb);
+    let (s_crlf, _) = zenlog::stream::scan_reader_streaming(&mut c_crlf, 0, &ScanFilter::default());
+    assert_eq!(f_crlf.state.total_events, s_crlf.total_events);
+}

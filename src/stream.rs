@@ -14,7 +14,9 @@ use crate::{
     cache::{load_append_checkpoint, save_append_checkpoint},
     drain::DrainState,
     multiline::{EventStitcher, is_continuation_raw_line},
-    simd::{ChunkHazards, Severity, parse_line, scan_chunk_hazards_with_seam},
+    simd::{
+        ChunkFastFlags, ChunkHazards, Severity, parse_line, scan_chunk_hazards_with_seam_flags,
+    },
     slicer::parallel_pread_fold,
     sys::{FileStamp, check_umbrella_dir, open_regular_ro, pread_full, sanitize_tty_str},
 };
@@ -477,6 +479,29 @@ pub fn scan_target_path(
     }
 }
 
+fn is_compressed_log_file(path: &Path) -> bool {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && (ext.eq_ignore_ascii_case("gz")
+            || ext.eq_ignore_ascii_case("gzip")
+            || ext.eq_ignore_ascii_case("zst")
+            || ext.eq_ignore_ascii_case("zstd"))
+    {
+        return true;
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut hdr = [0u8; 4];
+        if let Ok(n) = std::io::Read::read(&mut f, &mut hdr) {
+            if n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
+                return true;
+            }
+            if n >= 4 && hdr == [0x28, 0xb5, 0x2f, 0xfd] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn scan_directory_logs(dir: &Path, filter: &ScanFilter) -> io::Result<ScanOutcome> {
     check_umbrella_dir(dir, None)
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
@@ -484,18 +509,123 @@ fn scan_directory_logs(dir: &Path, filter: &ScanFilter) -> io::Result<ScanOutcom
     collect_log_files(dir, 0, &mut files)?;
     files.sort();
 
+    let workers = if filter.max_threads == 0 {
+        crate::slicer::max_worker_threads().min(3)
+    } else {
+        filter.max_threads.min(3)
+    }
+    .min(files.len().max(1));
     let mut combined = DrainState::new();
     let mut total_bytes = 0u64;
     let mut cum_lines = 0u64;
-    for fp in &files {
-        if let Ok(mut out) = scan_target_path(fp, filter) {
-            total_bytes += out.bytes_total;
-            out.state.offset_lines(cum_lines);
-            cum_lines += out.state.raw_lf_count.max(out.state.total_lines_in_events);
-            combined.raw_lf_count = cum_lines;
-            combined.merge_ordered(out.state);
+
+    if workers <= 1 || files.len() < 4 {
+        for fp in &files {
+            if let Ok(mut out) = scan_target_path(fp, filter) {
+                total_bytes += out.bytes_total;
+                out.state.offset_lines(cum_lines);
+                cum_lines += out.state.raw_lf_count.max(out.state.total_lines_in_events);
+                combined.raw_lf_count = cum_lines;
+                combined.merge_ordered(out.state);
+            }
+        }
+    } else {
+        let mut sub_filter = filter.clone();
+        sub_filter.max_threads = 1;
+        let mut cursor = 0usize;
+        while cursor < files.len() {
+            if is_compressed_log_file(&files[cursor]) {
+                // `.zst` decoders allocate up to an 8 MiB window; scan compressed shards 1-by-1 in order (< 12 MiB RSS!).
+                if let Ok(mut out) = scan_target_path(&files[cursor], &sub_filter) {
+                    total_bytes += out.bytes_total;
+                    out.state.offset_lines(cum_lines);
+                    cum_lines += out.state.raw_lf_count.max(out.state.total_lines_in_events);
+                    combined.raw_lf_count = cum_lines;
+                    combined.merge_ordered(out.state);
+                }
+                cursor += 1;
+                continue;
+            }
+            let mut end = cursor + 1;
+            while end < files.len()
+                && end - cursor < workers
+                && !is_compressed_log_file(&files[end])
+            {
+                end += 1;
+            }
+            let batch = &files[cursor..end];
+            cursor = end;
+            if batch.len() == 1 {
+                if let Ok(mut out) = scan_target_path(&batch[0], &sub_filter) {
+                    total_bytes += out.bytes_total;
+                    out.state.offset_lines(cum_lines);
+                    cum_lines += out.state.raw_lf_count.max(out.state.total_lines_in_events);
+                    combined.raw_lf_count = cum_lines;
+                    combined.merge_ordered(out.state);
+                }
+                continue;
+            }
+            let bw = workers.min(batch.len());
+            let next_idx = core::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<ScanOutcome>>> =
+                (0..batch.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                let mut spawned = 0usize;
+                for wid in 0..bw {
+                    let next_ref = &next_idx;
+                    let files_ref = batch;
+                    let slots_ref = &slots;
+                    let filt_ref = &sub_filter;
+                    if std::thread::Builder::new()
+                        .name(format!("zlog-dir{wid}"))
+                        .stack_size(512 * 1024)
+                        .spawn_scoped(s, move || {
+                            loop {
+                                let idx =
+                                    next_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                if idx >= files_ref.len() {
+                                    break;
+                                }
+                                if let Ok(out) = scan_target_path(&files_ref[idx], filt_ref)
+                                    && let Ok(mut g) = slots_ref[idx].lock()
+                                {
+                                    *g = Some(out);
+                                }
+                            }
+                        })
+                        .is_ok()
+                    {
+                        spawned += 1;
+                    }
+                }
+                if spawned == 0 {
+                    loop {
+                        let idx = next_idx.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if idx >= batch.len() {
+                            break;
+                        }
+                        if let Ok(out) = scan_target_path(&batch[idx], &sub_filter)
+                            && let Ok(mut g) = slots[idx].lock()
+                        {
+                            *g = Some(out);
+                        }
+                    }
+                }
+            });
+            for slot in slots {
+                if let Ok(mut g) = slot.into_inner()
+                    && let Some(mut out) = g.take()
+                {
+                    total_bytes += out.bytes_total;
+                    out.state.offset_lines(cum_lines);
+                    cum_lines += out.state.raw_lf_count.max(out.state.total_lines_in_events);
+                    combined.raw_lf_count = cum_lines;
+                    combined.merge_ordered(out.state);
+                }
+            }
         }
     }
+
     Ok(ScanOutcome {
         label: format!(
             "{} ({} files)",
@@ -571,13 +701,14 @@ pub fn scan_uncompressed_parallel(
             let lb_pre = win.lookbehind_bytes;
             let prev_cr = lb_pre.last() == Some(&b'\r');
             let utf8_seam = incomplete_utf8_suffix(lb_pre);
-            let (hz, _) = scan_chunk_hazards_with_seam(
+            let (hz, _, fast_flags) = scan_chunk_hazards_with_seam_flags(
                 win.raw_owned_bytes,
                 win.raw_start_offset,
                 utf8_seam,
                 allow_split,
                 prev_cr,
             );
+            let chunk_clean_ascii = fast_flags.pure_ascii && !fast_flags.has_ansi;
             let ls = (win.start_byte_offset - win.raw_start_offset) as usize;
             let skipped_lfs = memchr::memchr_iter(
                 b'\n',
@@ -615,18 +746,20 @@ pub fn scan_uncompressed_parallel(
                 // Enforce exact `MAX_CARRY_LINE_BYTES` (256 KiB <= `OVERLAP_BYTES`) parity with `scan_reader_streaming`!
                 let raw_line = &raw_no_cr[..raw_no_cr.len().min(MAX_CARRY_LINE_BYTES)];
                 if pos < owned_limit {
-                    // Zero-alloc single-line fast path when no active multiline & next line is not a continuation!
-                    let starts_py_tb = raw_line.len() >= 34
-                        && memchr::memchr(b'T', raw_line).is_some_and(|i| {
-                            raw_line[i..].starts_with(b"Traceback (most recent call last):")
-                        });
+                    // Zero-alloc single-line fast path, including immediately re-entering after flushing a completed active event!
+                    let starts_py_tb = crate::multiline::contains_traceback_header(raw_line);
                     let next_is_cont = if next_pos < lb.len() {
                         let peek_end = next_lf.unwrap_or(lb.len());
                         let peek_line = lb[next_pos..peek_end]
                             .strip_suffix(b"\r")
                             .unwrap_or(&lb[next_pos..peek_end]);
                         if peek_line.is_empty() {
-                            crate::multiline::line_can_bridge_blank(raw_line)
+                            let clean_cur = if memchr::memchr(0x1b, raw_line).is_some() {
+                                crate::simd::strip_ansi(raw_line, &mut ansi_scratch)
+                            } else {
+                                raw_line
+                            };
+                            crate::multiline::line_can_bridge_blank(clean_cur)
                         } else {
                             crate::multiline::is_continuation_after(Some(raw_line), peek_line)
                         }
@@ -634,8 +767,20 @@ pub fn scan_uncompressed_parallel(
                         false
                     };
 
-                    if !stitcher.has_active() && !starts_py_tb && !next_is_cont {
-                        st.ingest_single_raw_line(
+                    if !starts_py_tb && !next_is_cont && !stitcher.would_continue_or_shape(raw_line)
+                    {
+                        if stitcher.has_active()
+                            && let Some(ev) = stitcher.finish()
+                        {
+                            st.ingest_event(
+                                ev,
+                                filter.since_ms,
+                                filter.until_ms,
+                                filter.min_sev,
+                                grep_ref,
+                            );
+                        }
+                        st.ingest_single_raw_line_ex(
                             rel_line,
                             raw_line,
                             &mut ansi_scratch,
@@ -643,6 +788,7 @@ pub fn scan_uncompressed_parallel(
                             filter.until_ms,
                             filter.min_sev,
                             grep_ref,
+                            chunk_clean_ascii && line_end <= owned_limit,
                         );
                         stitcher.clear_prev_line();
                     } else if let Some(ev) =
@@ -776,14 +922,18 @@ pub fn scan_reader_streaming<R: Read>(
             }
         };
         let chunk = &read_buf[..n];
-        let (hz, (next_rem, next_rem_len)): (ChunkHazards, ([u8; 3], usize)) =
-            scan_chunk_hazards_with_seam(
-                chunk,
-                total_bytes,
-                &utf8_rem[..utf8_rem_len],
-                true,
-                prev_cr,
-            );
+        let (hz, (next_rem, next_rem_len), fast_flags): (
+            ChunkHazards,
+            ([u8; 3], usize),
+            ChunkFastFlags,
+        ) = scan_chunk_hazards_with_seam_flags(
+            chunk,
+            total_bytes,
+            &utf8_rem[..utf8_rem_len],
+            true,
+            prev_cr,
+        );
+        let chunk_clean_ascii = fast_flags.pure_ascii && !fast_flags.has_ansi;
         utf8_rem = next_rem;
         utf8_rem_len = next_rem_len;
         prev_cr = chunk.last() == Some(&b'\r');
@@ -792,10 +942,12 @@ pub fn scan_reader_streaming<R: Read>(
         total_bytes += n as u64;
 
         let mut pos = 0usize;
+        let mut cached_lf = memchr::memchr(b'\n', chunk);
         while pos < n {
-            if let Some(rel_lf) = memchr::memchr(b'\n', &chunk[pos..n]) {
-                let seg = &chunk[pos..pos + rel_lf];
-                let raw_line: &[u8] = if carry.is_empty() && !dropping_long_line {
+            if let Some(lf_idx) = cached_lf {
+                let seg = &chunk[pos..lf_idx];
+                let from_chunk_only = carry.is_empty() && !dropping_long_line;
+                let raw_line: &[u8] = if from_chunk_only {
                     let s = seg.strip_suffix(b"\r").unwrap_or(seg);
                     &s[..s.len().min(MAX_CARRY_LINE_BYTES)]
                 } else {
@@ -809,24 +961,50 @@ pub fn scan_reader_streaming<R: Read>(
                     }
                     &carry[..carry.len().min(MAX_CARRY_LINE_BYTES)]
                 };
-                let next_pos_in_chunk = pos + rel_lf + 1;
-                let starts_py_tb = raw_line.len() >= 34
-                    && memchr::memchr(b'T', raw_line).is_some_and(|i| {
-                        raw_line[i..].starts_with(b"Traceback (most recent call last):")
-                    });
-                let can_fast_single = !stitcher.has_active()
-                    && !starts_py_tb
-                    && if let Some(rel2) = memchr::memchr(b'\n', &chunk[next_pos_in_chunk..n]) {
-                        let peek_raw = &chunk[next_pos_in_chunk..next_pos_in_chunk + rel2];
-                        let peek_l = peek_raw.strip_suffix(b"\r").unwrap_or(peek_raw);
-                        !(peek_l.is_empty() && crate::multiline::line_can_bridge_blank(raw_line))
-                            && !crate::multiline::is_continuation_after(Some(raw_line), peek_l)
+                let next_pos_in_chunk = lf_idx + 1;
+                let next_lf = if next_pos_in_chunk < n {
+                    memchr::memchr(b'\n', &chunk[next_pos_in_chunk..n])
+                        .map(|d| next_pos_in_chunk + d)
+                } else {
+                    None
+                };
+                cached_lf = next_lf;
+                let starts_py_tb = crate::multiline::contains_traceback_header(raw_line);
+                let next_known_non_cont = if let Some(lf2) = next_lf {
+                    let peek_raw = &chunk[next_pos_in_chunk..lf2];
+                    let peek_l = peek_raw.strip_suffix(b"\r").unwrap_or(peek_raw);
+                    let bridges_blank = if peek_l.is_empty() {
+                        let clean_cur = if memchr::memchr(0x1b, raw_line).is_some() {
+                            crate::simd::strip_ansi(raw_line, &mut ansi_scratch)
+                        } else {
+                            raw_line
+                        };
+                        crate::multiline::line_can_bridge_blank(clean_cur)
                     } else {
                         false
                     };
+                    !bridges_blank
+                        && !crate::multiline::is_continuation_after(Some(raw_line), peek_l)
+                } else {
+                    false
+                };
 
-                if can_fast_single {
-                    st.ingest_single_raw_line(
+                if !starts_py_tb
+                    && next_known_non_cont
+                    && !stitcher.would_continue_or_shape(raw_line)
+                {
+                    if stitcher.has_active()
+                        && let Some(ev) = stitcher.finish()
+                    {
+                        st.ingest_event(
+                            ev,
+                            filter.since_ms,
+                            filter.until_ms,
+                            filter.min_sev,
+                            grep_ref,
+                        );
+                    }
+                    st.ingest_single_raw_line_ex(
                         line_no,
                         raw_line,
                         &mut ansi_scratch,
@@ -834,6 +1012,7 @@ pub fn scan_reader_streaming<R: Read>(
                         filter.until_ms,
                         filter.min_sev,
                         grep_ref,
+                        from_chunk_only && chunk_clean_ascii,
                     );
                     stitcher.clear_prev_line();
                 } else if let Some(ev) = stitcher.push_line_with_grep(line_no, raw_line, grep_bytes)
@@ -843,7 +1022,7 @@ pub fn scan_reader_streaming<R: Read>(
                 carry.clear();
                 dropping_long_line = false;
                 line_no += 1;
-                pos += rel_lf + 1;
+                pos = next_pos_in_chunk;
             } else {
                 let seg = &chunk[pos..n];
                 if !dropping_long_line {

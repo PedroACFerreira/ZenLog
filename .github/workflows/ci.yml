@@ -1,0 +1,147 @@
+name: ci
+
+# Every push and pull request runs Linux only. macOS and Windows runners cost
+# more, so start those by hand: Actions > ci > Run workflow.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - "site/**"
+      - "assets/**"
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/RELEASE-CHECKLIST.md"
+      - ".github/workflows/pages.yml"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "*.md"
+      - "docs/**"
+      - "site/**"
+      - "assets/**"
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/RELEASE-CHECKLIST.md"
+      - ".github/workflows/pages.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: linux-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, wasm32-wasip1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check repository slug and skill copies
+        run: |
+          ./scripts/set-repo-url.sh --check
+          cmp skills/zenlog/SKILL.md .agents/skills/zenlog/SKILL.md
+      - name: Format, clippy, rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo doc --locked --no-deps --document-private-items
+      - name: Test
+        run: cargo test --locked --release
+      - name: Build the static musl binary
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          bin=target/x86_64-unknown-linux-musl/release/zlog
+          if readelf -l "$bin" | grep -q INTERP || readelf -d "$bin" | grep -q NEEDED; then
+            echo "error: the musl binary is not static" >&2
+            exit 1
+          fi
+      - name: Smoke-test the installer
+        run: |
+          stage="$(mktemp -d "$RUNNER_TEMP/zlog-install.XXXXXX")"
+          export ZLOG_AGENT_HOME="$stage/home" ZLOG_CACHE_DIR="$stage/cache"
+          mkdir -p "$stage/pkg" "$ZLOG_AGENT_HOME"
+          cp target/x86_64-unknown-linux-musl/release/zlog scripts/install.sh "$stage/pkg/"
+          "$stage/pkg/install.sh" --dry-run --prefix "$stage/bin"
+          test ! -e "$stage/bin/zlog"
+          "$stage/pkg/install.sh" --prefix "$stage/bin"
+          "$stage/bin/zlog" --version
+          "$stage/pkg/install.sh" --uninstall --prefix "$stage/bin"
+          test ! -e "$stage/bin/zlog"
+      - name: Check the other targets
+        run: |
+          cargo check --locked --target aarch64-unknown-linux-musl
+          cargo check --locked --target wasm32-wasip1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.89.0"
+      - name: Check the minimum supported Rust version
+        run: cargo +1.89.0 check --locked --all-targets
+
+  other-platforms:
+    name: ${{ matrix.name }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+          - name: macos-x86_64
+            os: macos-26-intel
+          - name: windows-x86_64
+            os: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --release
+      - name: Smoke-test the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'zlog-install'
+          $env:ZLOG_AGENT_HOME = Join-Path $stage 'home'
+          $env:ZLOG_CACHE_DIR = Join-Path $stage 'cache'
+          $null = New-Item -ItemType Directory -Force "$stage\pkg", $env:ZLOG_AGENT_HOME
+          cargo build --locked --release
+          Copy-Item target\release\zlog.exe, scripts\install.ps1 "$stage\pkg"
+          foreach ($shell in 'pwsh', 'powershell') {
+            $run = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$stage\pkg\install.ps1", '-Prefix', "$stage\bin")
+            & $shell @run -NoPath
+            if ($LASTEXITCODE -ne 0) { throw "$shell install failed" }
+            & "$stage\bin\zlog.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw 'the installed binary does not run' }
+            & $shell @run -Uninstall
+            if ($LASTEXITCODE -ne 0 -or (Test-Path "$stage\bin\zlog.exe")) { throw "$shell uninstall failed" }
+          }

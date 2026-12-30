@@ -1,0 +1,33 @@
+name: Bug report
+description: zlog crashed, was slow, or gave a misleading digest.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Logs often contain secrets. Please replace tokens, hostnames, and customer data before pasting anything here.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `zlog --doctor`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Command and a small log that reproduces it
+      description: Ten to fifty redacted lines are usually enough.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: Output of `zlog --verify <FILE>`
+      description: Useful if a count or line number looks wrong.
+      render: text

@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest a log format, a ranking change, or a new option.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to find in your logs?
+      description: Include a few redacted lines if a format is not recognised.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like zlog to do?
+    validations:
+      required: true

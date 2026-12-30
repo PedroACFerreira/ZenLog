@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/PedroACFerreira/ZenLog/security/advisories/new
+    about: Report memory-safety, checkpoint, or installer problems privately.
+  - name: Question or discussion
+    url: https://github.com/PedroACFerreira/ZenLog/discussions/new
+    about: Ask about usage, benchmarks, or coding-agent setup.

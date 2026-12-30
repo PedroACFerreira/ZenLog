@@ -1,0 +1,162 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/logo-lockup-dark.svg">
+  <img alt="ZenLog" src="assets/brand/logo-lockup-light.svg" height="52">
+</picture>
+
+**Turn a huge log into 30 lines, with the first failure on top.**
+
+[![ci](https://github.com/PedroACFerreira/ZenLog/actions/workflows/ci.yml/badge.svg)](https://github.com/PedroACFerreira/ZenLog/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/PedroACFerreira/ZenLog?color=1E6B24)](https://github.com/PedroACFerreira/ZenLog/releases)
+[![license](https://img.shields.io/badge/license-MIT%20%2F%20Unlicense-1E6B24)](#credits-and-license)
+
+</div>
+
+<br>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
+    <img alt="Time to work through a whole log. 10 MiB: zlog 8.69 ms, lnav 194.0 ms, up to 22x faster. 100 MiB: zlog 77.0 ms, lnav 1,224.6 ms, 16x faster. 1 GiB log already opened once: 0.39 ms on the repeat run against 831.4 ms on the first, up to 2,130x faster. Memory stays near 5 MiB throughout." src="assets/brand/bench-hero-light.svg" width="760">
+  </picture>
+</p>
+
+When a service falls over, the line that explains it is usually buried under thousands of retries. `zlog` reads the whole log, folds the repeated lines together, keeps stack traces in one piece, and shows what broke first. The output is short enough to read at a glance or to hand to a coding agent.
+
+- **The first failure, not the last.** `tail` shows the retry storm at the end. `zlog` points to the line where a healthy log turned bad.
+- **Fast, and light on memory.** Up to 22x faster than `lnav` on a cold log, using about 5 MiB of RAM whether the log is 10 MiB or 1 GiB.
+- **Nearly instant the second time.** `zlog` remembers where it stopped and reads only what was added. That is up to 2,130x faster on tailed logs.
+
+This is a real digest of a 50,000-line Node log, cut to the lines that matter:
+
+```text
+$ zlog --llm checkout-api.jsonl
+zlog checkout-api.jsonl  (4.6 MiB | 50000 lines -> 50000 events -> 8 templates)
+first_failure: L14205 @ 2026-12-29T17:45:06.152Z [ERROR] (after 14204 healthy events): RangeError: session cache exceeded 262144 entries
+  |1:     at SessionCache.set (/srv/api/cache.js:57:13)
+templates (ranked by root-cause signal):
+   T2       5x FATAL fatal        L20205  JavaScript heap out of memory: Reached heap limit Allocation failed
+   T3       1x WARN rare_anomaly L14204  session eviction disabled, ttl=<NUM>
+   T4   20868x WARN retry_storm  L14207  redis ETIMEDOUT, retry <*> in <DUR>
+   T6       1x INFO rare_state   L14203  feature flag session_ttl changed from <NUM> to <NUM>
+```
+
+A feature flag set the session lifetime to 0, the cache stopped evicting, and the process ran out of memory. The 20,868 Redis timeouts came afterwards.
+
+## Install
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.sh | bash
+```
+
+Windows (x86_64), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.ps1 | iex
+```
+
+Both download the latest release, check its SHA-256, and install to `.local/bin` in your home folder. No administrator rights are needed.
+
+Homebrew:
+
+```sh
+brew tap pedroacferreira/zenlog https://github.com/PedroACFerreira/ZenLog
+brew install pedroacferreira/zenlog/zenlog
+```
+
+Cargo (Rust 1.89 or newer) or Nix:
+
+```sh
+cargo install --locked --git https://github.com/PedroACFerreira/ZenLog zenlog
+nix profile install github:PedroACFerreira/ZenLog
+```
+
+**Older or minimal Linux systems.** The Linux installer uses a static musl build of about 1 MiB that needs no system libraries, so the same file runs on old Debian and RHEL or CentOS releases, Alpine, NixOS, and current distributions, on x86_64 and ARM64. You can also copy it from the [releases page](https://github.com/PedroACFerreira/ZenLog/releases) straight onto a server.
+
+To uninstall, run `zlog --uninstall`, or add `--purge` to clear its cache as well.
+
+## Quick tour
+
+```sh
+# What went wrong?
+zlog service.log
+zlog logs/                          # a folder of logs
+zlog app.log.gz                     # gzip and zstd work directly
+kubectl logs my-pod | zlog -        # or read from a pipe
+
+# Look closer
+zlog around L14205 service.log      # the lines near line 14205
+zlog around 03:17:06 service.log    # or near a time
+zlog raw T1 service.log             # the original lines behind template T1
+zlog diff good.log bad.log          # what is new or missing since the good run
+
+# Narrow it down
+zlog --since 15m --level warn service.log
+zlog --grep "connection refused" service.log
+zlog --budget 60 service.log        # a longer digest (default 36 lines)
+
+# For scripts and coding agents
+zlog --llm service.log              # compact text for a prompt
+zlog --json service.log             # structured output
+zlog --audit-agents --fix           # teach your installed agents to use zlog
+
+# Check it on your own machine
+zlog --doctor
+zlog --verify service.log
+zlog --bench service.log
+```
+
+`--audit-agents --fix` adds one skill file for each coding agent it finds: Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor. It does not edit your existing settings, and `--unwire-agents` removes the files again.
+
+## Benchmarks
+
+| Log | Run | `zlog` | `lnav -n` | Speedup | `zlog` RAM | `lnav` RAM |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 10 MiB service log | first | **8.69 ms** | 194.01 ms | **22.3x** | 4.95 MiB | 37.26 MiB |
+| 100 MiB service log | first | **76.96 ms** | 1,224.6 ms | **15.9x** | 5.12 MiB | 80.83 MiB |
+| 1 GiB production log | first | **831.4 ms** | not measured | | 5.07 MiB | |
+| 1 GiB production log | repeat | **0.39 ms** | not measured | **2,130x** over the first run | 3.50 MiB | |
+
+`hyperfine` medians on an AMD Ryzen 9 9950X3D running Fedora Linux. `lnav` is a full interactive log viewer, so it does different work: treat this as the time to get through a file, not a verdict on `lnav`. The method, and how to repeat it, are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/how-it-works-dark.svg">
+    <img alt="Four stages: a parallel read with a SIMD scan, a stitcher that joins stack traces into one event, a ranker that groups lines into templates and puts rare ones first, and a 30-line digest. The next run verifies the saved checkpoint and reads only the appended bytes." src="assets/brand/how-it-works-light.svg" width="760">
+  </picture>
+</p>
+
+1. **Read.** Workers read the file in small pieces, so memory stays flat however large the log is.
+2. **Stitch.** Python tracebacks, Rust panics, Go goroutine dumps, Java and Node stacks, and stacks inside JSON fields each become one event.
+3. **Rank.** Lines that differ only in values such as IDs, addresses, and durations become one template with a count. Failures and one-off events rank above retries and heartbeats.
+4. **Remember.** A small checkpoint in `~/.cache/zlog` records the result. If the log has only grown, the next run reads just the new part. If it was changed or rotated, `zlog` reads it all again.
+
+`zlog` never changes your logs, and it stays offline unless you run `zlog --update` to check for a new version. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details.
+
+## When zlog won't help
+
+- **Short logs.** If it fits on one screen, just read it.
+- **You already know the text you want.** Use `grep`, `rg`, or [ZenGrep](https://github.com/PedroACFerreira/ZenGrep).
+- **You want to browse or follow a log live.** `lnav` and `tail -f` do that. `zlog` prints a summary and exits.
+- **You want to search weeks of logs across many machines.** That is a job for Loki, Elasticsearch, or similar.
+- **The failure was never logged.** `zlog` ranks what is there. It cannot see a cause that left no trace, and the first failure is a strong lead rather than proof.
+- **The log contains secrets.** Digests quote real lines and nothing is redacted, so check before you paste one somewhere public.
+- **Compressed or filtered runs.** They skip the checkpoint, so every run reads the whole file.
+
+## Companion tools
+
+- **[ZenPeek (`zpeek`)](https://github.com/PedroACFerreira/ZenPeek)** shows what is inside a Parquet, SQLite, or CSV file. `zlog` points you there if you give it one.
+- **[ZenGrep (`zrg`)](https://github.com/PedroACFerreira/ZenGrep)** is a faster `rg` for large codebases. `zlog raw` uses it when it is installed.
+- **[ZenFind (`zf`)](https://github.com/PedroACFerreira/ZenFind)** finds files almost instantly.
+- **[ZenGit (`zgit`)](https://github.com/PedroACFerreira/ZenGit)** speeds up `git` history searches.
+
+## Credits and license
+
+The template grouping follows the idea behind [Drain](https://github.com/logpai/Drain3), the log parsing method by Pinjia He and colleagues. ZenLog is built on the [`memchr`](https://github.com/BurntSushi/memchr), [`flate2`](https://github.com/rust-lang/flate2-rs), and [`ruzstd`](https://github.com/KillingSpark/zstd-rs) crates. [`lnav`](https://lnav.org) is the comparison in the benchmarks, and a very good log viewer.
+
+ZenLog is copyright (c) 2026 Pedro Ferreira and is dual-licensed under the [MIT license](LICENSE-MIT) or [The Unlicense](UNLICENSE), at your option (see [COPYING](COPYING)).

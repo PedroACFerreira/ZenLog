@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="380" viewBox="0 0 760 380" role="img" aria-label="ZenLog benchmarks: a 10 MiB log takes 8.69 ms vs 194.0 ms with lnav (22x faster), a 100 MiB log takes 77.0 ms vs 1,224.6 ms (16x faster), and re-reading a 1 GiB log from its checkpoint takes 0.39 ms vs 831.4 ms on the first run, with about 5 MiB of memory throughout.">
+  <title>ZenLog benchmarks: a 10 MiB log takes 8.69 ms vs 194.0 ms with lnav (22x faster), a 100 MiB log takes 77.0 ms vs 1,224.6 ms (16x faster), and re-reading a 1 GiB log from its checkpoint takes 0.39 ms vs 831.4 ms on the first run, with about 5 MiB of memory throughout.</title>
+  <text x="0" y="20" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="17" font-weight="700" fill="#141615">Time to work through a whole log</text>
+  <text x="760" y="20" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66" text-anchor="end">Lower is faster</text>
+  <rect x="0" y="34" width="760" height="1" fill="#D8D5CA"/>
+  <text x="0" y="62" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="650" fill="#141615">10 MiB service log</text>
+  <text x="556" y="62" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">first run</text>
+  <text x="72" y="87" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="650" fill="#141615" text-anchor="end">zlog</text>
+  <rect x="84" y="74" width="16.9" height="16" rx="2" fill="#1E6B24"/>
+  <text x="109.9" y="87" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#1E6B24">8.69 ms</text>
+  <text x="72" y="111" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66" text-anchor="end">lnav -n</text>
+  <rect x="84" y="98" width="378.4" height="16" rx="2" fill="#9AA2AD"/>
+  <text x="471.4" y="111" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66">194.0 ms</text>
+  <text x="760" y="69" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">up to</text>
+  <text x="760" y="94" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="28" font-weight="800" fill="#1E6B24" text-anchor="end" letter-spacing="-0.8">22x</text>
+  <text x="760" y="112" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">faster</text>
+  <text x="0" y="148" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="650" fill="#141615">100 MiB service log</text>
+  <text x="556" y="148" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">first run</text>
+  <text x="72" y="173" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="650" fill="#141615" text-anchor="end">zlog</text>
+  <rect x="84" y="160" width="23.8" height="16" rx="2" fill="#1E6B24"/>
+  <text x="116.8" y="173" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#1E6B24">77.0 ms</text>
+  <text x="72" y="197" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66" text-anchor="end">lnav -n</text>
+  <rect x="84" y="184" width="378.4" height="16" rx="2" fill="#9AA2AD"/>
+  <text x="471.4" y="197" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66">1,224.6 ms</text>
+  <text x="760" y="180" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="28" font-weight="800" fill="#1E6B24" text-anchor="end" letter-spacing="-0.8">16x</text>
+  <text x="760" y="198" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">faster</text>
+  <text x="0" y="234" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="14" font-weight="650" fill="#141615">1 GiB log you already opened</text>
+  <text x="556" y="234" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">repeat run, ZLOGIDX1 checkpoint</text>
+  <text x="72" y="259" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="650" fill="#141615" text-anchor="end">repeat</text>
+  <rect x="84" y="246" width="3" height="16" rx="2" fill="#1E6B24"/>
+  <text x="96" y="259" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#1E6B24">0.39 ms</text>
+  <text x="72" y="283" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66" text-anchor="end">first run</text>
+  <rect x="84" y="270" width="378.4" height="16" rx="2" fill="#9AA2AD"/>
+  <text x="471.4" y="283" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66">831.4 ms</text>
+  <text x="760" y="241" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">up to</text>
+  <text x="760" y="266" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="28" font-weight="800" fill="#1E6B24" text-anchor="end" letter-spacing="-0.8">2,130x</text>
+  <text x="760" y="284" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="end">faster on tailed logs</text>
+  <rect x="0.5" y="312.5" width="759" height="40" rx="6" fill="#ECEAE1" stroke="#D8D5CA" stroke-width="1"/>
+  <text x="16" y="337" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="700" fill="#141615">Memory stays flat</text>
+  <text x="150" y="337" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="650" fill="#1E6B24">4.95 MiB at 10 MiB, 5.12 MiB at 100 MiB, 5.07 MiB at 1 GiB</text>
+  <text x="744" y="337" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="400" fill="#565E66" text-anchor="end">lnav: 37 to 81 MiB</text>
+  <text x="0" y="373" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66">Bars are scaled within each pair. AMD Ryzen 9 9950X3D, Fedora Linux, hyperfine medians, zlog 0.1.0.</text>
+</svg>

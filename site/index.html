@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZenLog (zlog) | Find what broke first in a huge log</title>
+  <meta name="description" content="zlog turns a huge log into about 30 lines, with the first failure on top. Up to 22x faster than lnav on a cold log, in about 5 MiB of RAM.">
+  <link rel="canonical" href="https://pedroacferreira.github.io/ZenLog/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ZenLog (zlog) | Find what broke first in a huge log">
+  <meta property="og:description" content="50,000 log lines in, about 24 lines out, with the root cause first. One static binary for Linux, macOS, and Windows.">
+  <meta property="og:url" content="https://pedroacferreira.github.io/ZenLog/">
+  <meta property="og:image" content="https://pedroacferreira.github.io/ZenLog/social-card-1280x640.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="ZenLog: 50,000 log lines in, 24 lines out, root cause first.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-3 -3 38 38'%3E%3Crect x='-3' y='-3' width='38' height='38' rx='6' fill='%23111214'/%3E%3Cpath fill='%23E6EDF3' d='M2 2H30V6L10 26H30V30H2V26L22 6H2Z'/%3E%3Cpath fill='none' stroke='%23E6EDF3' stroke-width='2.6' d='M2 16H11'/%3E%3Cpath fill='none' stroke='%23B8F23A' stroke-width='2.6' stroke-linejoin='round' d='M17.5 17.5H21L23.6 11L26.4 22L28 17.5H31'/%3E%3C/svg%3E">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "ZenLog",
+    "alternateName": "zlog",
+    "softwareVersion": "0.1.0",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "description": "Turns a huge log into a short digest with the first failure on top.",
+    "url": "https://pedroacferreira.github.io/ZenLog/",
+    "downloadUrl": "https://github.com/PedroACFerreira/ZenLog/releases",
+    "license": "https://opensource.org/licenses/MIT"
+  }
+  </script>
+  <script>
+    (function () {
+      var t = null;
+      try { t = localStorage.getItem("zenlog-theme"); } catch (_) {}
+      if (t !== "dark" && t !== "light") {
+        t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #F5F4EE; --card: #ECEAE1; --control: #FAF9F5; --rule: #D8D5CA;
+      --ink: #141615; --muted: #565E66; --accent: #1E6B24; --on-accent: #FAF9F5;
+      --bar: #9AA2AD; --off: #D8D5CA;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #111214; --card: #171A1E; --control: #1D2127; --rule: #282D34;
+      --ink: #E6EDF3; --muted: #9198A1; --accent: #B8F23A; --on-accent: #111214;
+      --bar: #4B535E; --off: #282D34;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { -webkit-text-size-adjust: 100%; scroll-padding-top: 76px; }
+    body {
+      background: var(--bg); color: var(--ink);
+      font: 400 1rem/1.55 Inter, "Adwaita Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-ligatures: none; }
+    code { font-size: 0.92em; overflow-wrap: anywhere; }
+    a { color: inherit; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+    a:hover { color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+    .muted { color: var(--muted); }
+
+    header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--rule); }
+    .bar { display: flex; align-items: center; gap: 8px; min-height: 60px; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; margin-right: auto; font-weight: 700; font-size: 1.15rem; letter-spacing: -0.02em; text-decoration: none; }
+    .brand:hover { color: var(--ink); }
+    .brand svg { width: 28px; height: 28px; }
+    nav { display: flex; }
+    nav a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding: 0 12px; font-size: 0.94rem; text-decoration: none; }
+
+    button { font: inherit; color: inherit; cursor: pointer; }
+    .btn {
+      min-height: 44px; min-width: 44px; padding: 0 16px; border: 1px solid var(--rule); border-radius: 6px;
+      background: var(--control); font-size: 0.94rem; font-weight: 550; transition: border-color 0.12s;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+    .group { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    h1, h2 { letter-spacing: -0.028em; line-height: 1.1; text-wrap: balance; }
+    h1 { font-size: clamp(2.1rem, 5vw, 3.5rem); font-weight: 750; }
+    h2 { font-size: clamp(1.6rem, 3vw, 2.15rem); font-weight: 700; margin-bottom: 10px; }
+    h3 { font-size: 1.05rem; font-weight: 650; }
+    section { padding: 56px 0; border-top: 1px solid var(--rule); }
+    .lede { max-width: 64ch; color: var(--muted); }
+
+    .hero { border: 0; padding: 48px 0 40px; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 40px; align-items: end; }
+    .hero p { margin-top: 16px; font-size: 1.08rem; max-width: 52ch; color: var(--muted); }
+    .install .group { margin-bottom: 8px; }
+    .cmd { display: flex; align-items: stretch; background: var(--card); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; }
+    .cmd code { flex: 1; min-width: 0; padding: 14px 16px; font-size: 0.86rem; line-height: 1.5; align-self: center; }
+    .cmd .btn { border-width: 0 0 0 1px; border-radius: 0; }
+    .cmd .btn:focus-visible { outline-offset: -3px; }
+    .note { overflow-wrap: anywhere; min-height: 1.6em; margin-top: 8px; font-size: 0.9rem; color: var(--muted); }
+    .note.on { color: var(--accent); font-weight: 600; }
+
+    .sim { border: 1px solid var(--rule); border-radius: 10px; background: var(--card); overflow: hidden; }
+    .sim-top { padding: 16px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 24px; }
+    .prompt { padding: 10px 16px; border-top: 1px solid var(--rule); font-size: 0.86rem; overflow-wrap: anywhere; }
+    .prompt b { color: var(--accent); font-weight: 600; }
+    #out {
+      height: 500px; overflow: auto; padding: 14px 16px; background: var(--control);
+      border: solid var(--rule); border-width: 1px 0; font-size: 0.8rem; line-height: 1.6; color: var(--muted); tab-size: 4;
+    }
+    #out:focus-visible { outline-offset: -2px; }
+    #out .s { color: var(--ink); }
+    #out .h { color: var(--accent); font-weight: 650; }
+    .sim-foot { padding: 14px 16px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 24px; align-items: center; }
+    .sim-foot p { font-size: 0.94rem; }
+    .sim-foot .btn { grid-column: 2; grid-row: 1 / span 2; }
+
+    .panel { margin-top: 24px; padding: 20px; background: var(--card); border: 1px solid var(--rule); border-radius: 10px; }
+    .controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+    .row { display: grid; grid-template-columns: 110px minmax(0, 1fr) 110px; gap: 14px; align-items: center; margin-top: 12px; }
+    .track { height: 26px; }
+    .fill { display: block; height: 100%; min-width: 3px; border-radius: 3px; background: var(--bar); transition: width 0.25s ease-out; }
+    .row.us .fill { background: var(--accent); }
+    .row.us { font-weight: 650; }
+    .row span:last-child { text-align: right; }
+    .result { margin-top: 20px; font-size: 1.3rem; font-weight: 700; letter-spacing: -0.015em; }
+
+    .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 48px; }
+    .two > div > p { margin-bottom: 18px; color: var(--muted); }
+    .workers { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 18px 0 12px; }
+    .workers i { height: 36px; border-radius: 4px; background: var(--off); transition: background 0.15s; }
+    .workers i.on { background: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
+    th, td { text-align: left; padding: 11px 12px 11px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+    thead th { font-size: 0.86rem; font-weight: 550; color: var(--muted); }
+    tbody th { font-weight: 600; }
+
+    .limits { list-style: none; margin-top: 20px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 48px; }
+    .limits b { display: block; font-weight: 650; }
+    .limits span { color: var(--muted); }
+
+    footer { border-top: 1px solid var(--rule); padding: 32px 0 48px; font-size: 0.94rem; }
+    footer nav { flex-wrap: wrap; margin: 0 -12px 8px; }
+    footer p { color: var(--muted); }
+
+    @media (max-width: 860px) {
+      .hero, .two { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+      .hero { padding-top: 32px; }
+      .limits { grid-template-columns: minmax(0, 1fr); }
+      section { padding: 44px 0; }
+    }
+    @media (max-width: 600px) {
+      .wrap { padding: 0 16px; }
+      header nav a.wide { display: none; }
+      nav a { padding: 0 8px; }
+      .sim-top .group, .controls .group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+      .sim-top .group.three { display: flex; flex-wrap: nowrap; }
+      .sim-top .three .btn { flex: 1 1 auto; }
+      .controls .group.three { grid-template-columns: 1fr; }
+      .btn { padding: 0 6px; }
+      #os .btn, #load .btn, .cmd .btn, header .btn { padding: 0 12px; }
+      footer nav { margin: 0 -8px 8px; }
+      #out { height: 420px; font-size: 0.76rem; }
+      .sim-foot { grid-template-columns: minmax(0, 1fr); }
+      .sim-foot .btn { grid-column: 1; grid-row: auto; margin-top: 6px; }
+      .row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+      .row .track { grid-column: 1 / -1; grid-row: 2; }
+      thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+      tbody, tr, tbody th, td { display: block; }
+      tr { padding: 12px 0; border-bottom: 1px solid var(--rule); }
+      tbody th, td { border: 0; padding: 0; }
+      td { color: var(--muted); }
+    }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#top" aria-label="ZenLog, top of page">
+        <svg viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M2 2H30V6L10 26H30V30H2V26L22 6H2Z"/><path fill="none" stroke="currentColor" stroke-width="2.6" d="M2 16H11"/><path fill="none" stroke="var(--accent)" stroke-width="2.6" stroke-linejoin="round" d="M17.5 17.5H21L23.6 11L26.4 22L28 17.5H31"/></svg>
+        ZenLog
+      </a>
+      <nav aria-label="Main">
+        <a class="wide" href="#speed">Speed</a>
+        <a class="wide" href="#platforms">Platforms</a>
+        <a class="wide" href="#limits">Limits</a>
+        <a href="https://github.com/PedroACFerreira/ZenLog">GitHub</a>
+      </nav>
+      <button class="btn" id="theme" type="button">Dark</button>
+    </div>
+  </header>
+
+  <main class="wrap" id="top">
+    <section class="hero">
+      <div>
+        <h1>Find what broke first in a huge log.</h1>
+        <p><code>zlog</code> folds thousands of repeated lines together, keeps stack traces whole, and puts the first failure on top. The answer is about 30 lines, for you or your coding agent.</p>
+      </div>
+      <div class="install">
+        <div class="group" id="os" aria-label="Install method">
+          <button class="btn" type="button" aria-pressed="true" data-cmd="curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.sh | bash" data-note="Checks the download against its SHA-256. No root needed.">Linux, macOS</button>
+          <button class="btn" type="button" aria-pressed="false" data-cmd="irm https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.ps1 | iex" data-note="Run in PowerShell. No administrator rights needed.">Windows</button>
+          <button class="btn" type="button" aria-pressed="false" data-cmd="brew install pedroacferreira/zenlog/zenlog" data-note="First run: brew tap pedroacferreira/zenlog https://github.com/PedroACFerreira/ZenLog">Homebrew</button>
+          <button class="btn" type="button" aria-pressed="false" data-cmd="cargo install --locked --git https://github.com/PedroACFerreira/ZenLog zenlog" data-note="Needs Rust 1.89 or newer.">Cargo</button>
+        </div>
+        <div class="cmd">
+          <code id="cmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenLog/main/scripts/install.sh | bash</code>
+          <button class="btn" id="copy" type="button">Copy</button>
+        </div>
+        <p class="note" id="note" role="status">Checks the download against its SHA-256. No root needed.</p>
+      </div>
+    </section>
+
+    <div class="sim" id="demo">
+      <div class="sim-top">
+        <div class="group three" id="scenario" aria-label="Example log">
+          <button class="btn" type="button" aria-pressed="true" data-v="k8s">Kubernetes</button>
+          <button class="btn" type="button" aria-pressed="false" data-v="node">Node</button>
+          <button class="btn" type="button" aria-pressed="false" data-v="go">Go</button>
+        </div>
+        <div class="group" id="view" aria-label="View">
+          <button class="btn" type="button" aria-pressed="false" data-v="raw">Raw log</button>
+          <button class="btn" type="button" aria-pressed="true" data-v="llm">Digest</button>
+          <button class="btn" type="button" aria-pressed="false" data-v="around">Around L14205</button>
+          <button class="btn" type="button" aria-pressed="false" data-v="diff">Diff vs good run</button>
+        </div>
+      </div>
+      <p class="prompt mono"><b>$</b> <span id="prompt">zlog --llm ingest-crashloop.log</span></p>
+      <pre id="out" tabindex="0" role="region" aria-label="Command output"><span class="s">zlog ingest-crashloop.log  (5.1 MiB | 50000 lines -&gt; 49970 events -&gt; 9 templates)
+</span><span>span: 2026-12-29T03:12:00.017Z .. 2026-12-29T03:26:38.686Z (878.7s)  vol:[▆▅▆▅▅▇▆▆█▆█▆▆█▆▆]  err:[·····█·██·█·█·█·]
+</span><span>levels: FATAL=0 ERROR=12 WARN=27722 INFO=20460 DEBUG=1776 OTHER=0  (~18878 distinct msgs)
+</span><span class="h">first_failure: L14205 @ 2026-12-29T03:17:06.110Z [ERROR] (after 14204 healthy events): ingest.main unhandled exception in consumer startup
+</span><span>templates (ranked by root-cause signal):
+</span><span class="s">   T1       6x ERROR stacktrace   L14206  Traceback (most recent call last): -&gt; ValueError: invalid literal for int() with base 10: ''
+</span><span class="s">      |   File "/app/ingest/main.py", line 88, in &lt;module&gt;
+</span><span class="s">      |     run_consumer(load_config())
+</span><span class="s">   T2       6x ERROR error        L14205  ingest.main unhandled exception in consumer startup
+</span><span>   T3   18529x WARN retry_storm  L14212  kubelet Back-off restarting failed container=ingest &lt;*&gt; restart_count=&lt;NUM&gt;
+</span><span>      e.g. kubelet Back-off restarting failed container=ingest pod=ingest-7d9f…
+</span><span>   T4    9193x WARN retry_storm  L14214  kubelet Readiness probe failed: dial tcp &lt;IP&gt; connect: connection refused
+</span><span>      e.g. kubelet Readiness probe failed: dial tcp 10.42.9.99:8080: connect: …
+</span><span class="s">   T5       1x INFO rare_state   L14203  kubelet configmap ingest-config updated revision=&lt;NUM&gt; keys=DB_POOL_SIZE,BATCH_ROWS
+</span><span>      e.g. kubelet configmap ingest-config updated revision=42 keys=DB_POOL_SI…
+</span><span class="s">   T6       1x INFO rare_state   L14204  kubelet rolling restart deployment=ingest reason=config-change
+</span><span>   T7   15993x INFO heartbeat    L1      ingest.worker processed batch=&lt;NUM&gt; rows=&lt;NUM&gt; latency=&lt;DUR&gt;
+</span><span>      e.g. ingest.worker processed batch=100000 rows=512 latency=16ms
+</span><span>   T8    4465x INFO heartbeat    L3      kubelet liveness probe ok &lt;*&gt; status=&lt;NUM&gt;
+</span><span>      e.g. kubelet liveness probe ok pod=ingest-7d9f8c6b5-m8q1z status=200
+</span><span>   T9    1776x DEBUG heartbeat    L9      ingest.pool checkout conn=&lt;NUM&gt; idle=&lt;NUM&gt;
+</span><span>      e.g. ingest.pool checkout conn=11 idle=1
+</span></pre>
+      <div class="sim-foot">
+        <p id="size"><strong>22 lines, 2,020 bytes, about 505 tokens</strong></p>
+        <p id="story" class="muted">A config change left DB_POOL_SIZE empty, so the service crashed on startup. 27,722 restart and probe warnings then buried the traceback.</p>
+        <button class="btn" id="next" type="button">Look around L14205</button>
+      </div>
+    </div>
+    <p class="note" style="margin-bottom:48px">Real <code>zlog</code> 0.1.0 output, captured from generated 50,000-line logs. Token counts assume 4 bytes per token.</p>
+
+    <section id="speed">
+      <h2>Up to 22x faster cold, and up to 2,130x faster on tailed logs</h2>
+      <p class="lede">The first run reads the whole file. After that, <code>zlog</code> picks up where it stopped and reads only what was added.</p>
+      <div class="panel">
+        <div class="controls">
+          <div class="group three" id="log" aria-label="Log size">
+            <button class="btn" type="button" aria-pressed="true" data-v="10">10 MiB</button>
+            <button class="btn" type="button" aria-pressed="false" data-v="100">100 MiB</button>
+            <button class="btn" type="button" aria-pressed="false" data-v="1g">1 GiB, opened before</button>
+          </div>
+          <div class="group" id="metric" aria-label="Measure">
+            <button class="btn" type="button" aria-pressed="true" data-v="time">Time</button>
+            <button class="btn" type="button" aria-pressed="false" data-v="ram">Memory</button>
+          </div>
+        </div>
+        <div aria-live="polite">
+          <div class="row us"><span id="n0">zlog</span><span class="track"><span class="fill" id="b0" style="width:4.5%"></span></span><span id="v0">8.69 ms</span></div>
+          <div class="row"><span id="n1">lnav -n</span><span class="track"><span class="fill" id="b1" style="width:100%"></span></span><span id="v1">194.01 ms</span></div>
+          <p class="result" id="result">Up to 22x faster</p>
+        </div>
+      </div>
+      <p class="note">Medians from hyperfine on an AMD Ryzen 9 9950X3D, Fedora Linux. <code>lnav</code> is a full interactive viewer and does different work, so read this as time to get through a file. <a href="https://github.com/PedroACFerreira/ZenLog/blob/main/docs/BENCHMARKS.md">Method</a></p>
+    </section>
+
+    <section id="platforms">
+      <div class="two">
+        <div>
+          <h2>Polite when many agents run it</h2>
+          <p>Hundreds of agents can check logs on one machine at once. <code>zlog</code> uses fewer workers as the machine gets busier, and respects container CPU limits.</p>
+          <div class="group" id="load" aria-label="Machine load">
+            <button class="btn" type="button" aria-pressed="true" data-n="4" data-t="Up to 4 workers by default.">Normal</button>
+            <button class="btn" type="button" aria-pressed="false" data-n="2" data-t="At most 2 workers once load reaches 1.25 times the CPU count.">Busy</button>
+            <button class="btn" type="button" aria-pressed="false" data-n="1" data-t="1 worker once load reaches twice the CPU count.">Overloaded</button>
+            <button class="btn" type="button" aria-pressed="false" data-n="1" data-t="ZLOG_SWARM=1 always uses 1 worker.">Swarm mode</button>
+          </div>
+          <div class="workers" id="workers" aria-hidden="true"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div>
+          <p id="load-note" role="status">Up to 4 workers by default.</p>
+        </div>
+        <div>
+          <h2>One file, almost any machine</h2>
+          <p>The Linux build is static. It needs no system libraries, so you can copy it to an old server and run it.</p>
+          <table>
+            <thead><tr><th scope="col">System</th><th scope="col">Processor</th><th scope="col">How to get it</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">Linux, any distribution</th><td>x86_64, ARM64</td><td>Static download, about 1 MiB</td></tr>
+              <tr><th scope="row">Linux with glibc</th><td>x86_64</td><td>Download</td></tr>
+              <tr><th scope="row">macOS 11 or newer</th><td>Apple silicon, Intel</td><td>Download or Homebrew</td></tr>
+              <tr><th scope="row">Windows</th><td>x86_64</td><td>Download</td></tr>
+              <tr><th scope="row">WebAssembly (WASI)</th><td>wasm32-wasip1</td><td>Build from source</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="limits">
+      <h2>When zlog won't help</h2>
+      <ul class="limits">
+        <li><b>The log is short</b><span>If it fits on one screen, just read it.</span></li>
+        <li><b>You know the text you want</b><span>Use grep, rg, or ZenGrep.</span></li>
+        <li><b>You want to browse or follow live</b><span>lnav and tail -f do that. zlog prints a summary and exits.</span></li>
+        <li><b>You need weeks of logs from many machines</b><span>Use Loki, Elasticsearch, or similar.</span></li>
+        <li><b>The cause was never logged</b><span>The first failure is a strong lead, not proof.</span></li>
+        <li><b>The log contains secrets</b><span>Digests quote real lines and nothing is redacted. Check before you share one.</span></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <nav aria-label="Related projects">
+        <a href="https://github.com/PedroACFerreira/ZenPeek">ZenPeek</a>
+        <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep</a>
+        <a href="https://github.com/PedroACFerreira/ZenFind">ZenFind</a>
+        <a href="https://github.com/PedroACFerreira/ZenGit">ZenGit</a>
+        <a href="https://github.com/PedroACFerreira/ZenLog/blob/main/docs/ARCHITECTURE.md">How it works</a>
+        <a href="https://github.com/PedroACFerreira/ZenLog/blob/main/SECURITY.md">Security</a>
+      </nav>
+      <p>ZenLog is free and open source under MIT or the Unlicense. It never changes your logs, and it works offline.</p>
+    </div>
+  </footer>
+
+  <script type="application/json" id="data">{"k8s":{"story":"A config change left DB_POOL_SIZE empty, so the service crashed on startup. 27,722 restart and probe warnings then buried the traceback.","views":{"raw":{"cmd":"tail -n 40 ingest-crashloop.log","size":"50,000 lines, 5.1 MiB, about 1.3 million tokens in full","lines":[["","2026-12-29T03:26:38.032Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.045Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.047Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.072Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.102Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.125Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.145Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.155Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.183Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.204Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.208Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.237Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.254Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.284Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.314Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.316Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.320Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.342Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.359Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.363Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.384Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.412Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.432Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.435Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.455Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.460Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.476Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.479Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.507Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.532Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"],["","2026-12-29T03:26:38.552Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.565Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.581Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.600Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.623Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.647Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.653Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=40"],["","2026-12-29T03:26:38.659Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.668Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=40"],["","2026-12-29T03:26:38.686Z WARN kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=40"]]},"llm":{"cmd":"zlog --llm ingest-crashloop.log","size":"22 lines, 2,020 bytes, about 505 tokens","lines":[["s","zlog ingest-crashloop.log  (5.1 MiB | 50000 lines -> 49970 events -> 9 templates)"],["","span: 2026-12-29T03:12:00.017Z .. 2026-12-29T03:26:38.686Z (878.7s)  vol:[▆▅▆▅▅▇▆▆█▆█▆▆█▆▆]  err:[·····█·██·█·█·█·]"],["","levels: FATAL=0 ERROR=12 WARN=27722 INFO=20460 DEBUG=1776 OTHER=0  (~18878 distinct msgs)"],["h","first_failure: L14205 @ 2026-12-29T03:17:06.110Z [ERROR] (after 14204 healthy events): ingest.main unhandled exception in consumer startup"],["","templates (ranked by root-cause signal):"],["s","   T1       6x ERROR stacktrace   L14206  Traceback (most recent call last): -> ValueError: invalid literal for int() with base 10: ''"],["s","      |   File \"/app/ingest/main.py\", line 88, in \u003cmodule>"],["s","      |     run_consumer(load_config())"],["s","   T2       6x ERROR error        L14205  ingest.main unhandled exception in consumer startup"],["","   T3   18529x WARN retry_storm  L14212  kubelet Back-off restarting failed container=ingest \u003c*> restart_count=\u003cNUM>"],["","      e.g. kubelet Back-off restarting failed container=ingest pod=ingest-7d9f…"],["","   T4    9193x WARN retry_storm  L14214  kubelet Readiness probe failed: dial tcp \u003cIP> connect: connection refused"],["","      e.g. kubelet Readiness probe failed: dial tcp 10.42.9.99:8080: connect: …"],["s","   T5       1x INFO rare_state   L14203  kubelet configmap ingest-config updated revision=\u003cNUM> keys=DB_POOL_SIZE,BATCH_ROWS"],["","      e.g. kubelet configmap ingest-config updated revision=42 keys=DB_POOL_SI…"],["s","   T6       1x INFO rare_state   L14204  kubelet rolling restart deployment=ingest reason=config-change"],["","   T7   15993x INFO heartbeat    L1      ingest.worker processed batch=\u003cNUM> rows=\u003cNUM> latency=\u003cDUR>"],["","      e.g. ingest.worker processed batch=100000 rows=512 latency=16ms"],["","   T8    4465x INFO heartbeat    L3      kubelet liveness probe ok \u003c*> status=\u003cNUM>"],["","      e.g. kubelet liveness probe ok pod=ingest-7d9f8c6b5-m8q1z status=200"],["","   T9    1776x DEBUG heartbeat    L9      ingest.pool checkout conn=\u003cNUM> idle=\u003cNUM>"],["","      e.g. ingest.pool checkout conn=11 idle=1"]]},"around":{"cmd":"zlog around L14205 ingest-crashloop.log","size":"30 lines, 3,141 bytes, about 785 tokens","lines":[["s","zlog around line 14205 (2026-12-29T03:17:06.110Z):"],["","    [... 17 background events omitted (e.g. ingest.pool checkout conn=16 idle=5) ...]"],["","    L14202  03:17:06.088Z [INFO] ingest.worker processed batch=114201 rows=256 latency=44ms"],["s","    L14203  03:17:06.097Z [INFO] kubelet configmap ingest-config updated revision=42 keys=DB_POOL_SIZE,BATCH_ROWS"],["s","    L14204  03:17:06.106Z [INFO] kubelet rolling restart deployment=ingest reason=config-change"],["h",">>> L14205  03:17:06.110Z [ERROR] ingest.main unhandled exception in consumer startup"],["s","    L14206  [ERROR] Traceback (most recent call last): -> ValueError: invalid literal for int() with base 10: ''"],["s","       |   File \"/app/ingest/main.py\", line 88, in \u003cmodule>"],["s","       |     run_consumer(load_config())"],["s","       |   File \"/app/ingest/config.py\", line 41, in load_config"],["s","       |     pool_size=int(env[\"DB_POOL_SIZE\"]),"],["","    L14212  03:17:06.123Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=1"],["","    L14213  03:17:06.148Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=1"],["","    L14214  03:17:06.155Z [WARN] kubelet Readiness probe failed: dial tcp 10.42.9.99:8080: connect: connection refused"],["","    L14215  03:17:06.173Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=1"],["","    L14216  03:17:06.179Z [INFO] ingest.worker processed batch=114215 rows=1024 latency=26ms"],["","    L14217  03:17:06.206Z [WARN] kubelet Readiness probe failed: dial tcp 10.42.7.166:8080: connect: connection refused"],["","    L14218  03:17:06.217Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-t5v9c restart_count=1"],["","    L14219  03:17:06.242Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=1"],["","    L14220  03:17:06.244Z [WARN] kubelet Readiness probe failed: dial tcp 10.42.6.60:8080: connect: connection refused"],["","    L14221  03:17:06.265Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=1"],["","    L14222  03:17:06.278Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=1"],["","    L14223  03:17:06.292Z [WARN] kubelet Readiness probe failed: dial tcp 10.42.8.155:8080: connect: connection refused"],["","    L14224  03:17:06.309Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=1"],["","    L14225  03:17:06.334Z [DEBUG] ingest.pool checkout conn=3 idle=12"],["","    L14226  03:17:06.338Z [WARN] kubelet Readiness probe failed: dial tcp 10.42.3.76:8080: connect: connection refused"],["","    L14227  03:17:06.349Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=1"],["","    L14228  03:17:06.356Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-x2k4p restart_count=1"],["","    L14229  03:17:06.385Z [WARN] kubelet Readiness probe failed: dial tcp 10.42.9.106:8080: connect: connection refused"],["","    L14230  03:17:06.398Z [WARN] kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=1"]]},"diff":{"cmd":"zlog diff ingest-crashloop-good.log ingest-crashloop.log","size":"14 lines, 1,502 bytes, about 375 tokens","lines":[["s","zlog diff: ingest-crashloop-good.log (41000 events) -> ingest-crashloop.log (49970 events)  [3 unchanged templates hidden]"],["h","  + NEW [ERROR] new_failure       6x (L14205)  ingest.main unhandled exception in consumer startup"],["","      e.g. ingest.main unhandled exception in consumer startup"],["h","  + NEW [ERROR] new_failure       6x (L14206)  Traceback (most recent call last): -> ValueError: invalid literal for int() with base 10: ''"],["","      e.g. Traceback (most recent call last):   File \"/app/ingest/main.py\", line 88, in \u003cmodule>     run_consumer(load_c…"],["","  + NEW [WARN] new_failure   18529x (L14212)  kubelet Back-off restarting failed container=ingest \u003c*> restart_count=\u003cNUM>"],["","      e.g. kubelet Back-off restarting failed container=ingest pod=ingest-7d9f8c6b5-m8q1z restart_count=1"],["","  + NEW [WARN] new_failure    9193x (L14214)  kubelet Readiness probe failed: dial tcp \u003cIP> connect: connection refused"],["","      e.g. kubelet Readiness probe failed: dial tcp 10.42.9.99:8080: connect: connection refused"],["s","  - MISSING [INFO] (1x in good -> 0x in bad)  ingest.main nightly ingest complete rows=\u003cNUM> status=ok"],["s","  + NEW [INFO] new_template      1x (L14203)  kubelet configmap ingest-config updated revision=\u003cNUM> keys=DB_POOL_SIZE,BATCH_ROWS"],["","      e.g. kubelet configmap ingest-config updated revision=42 keys=DB_POOL_SIZE,BATCH_ROWS"],["s","  + NEW [INFO] new_template      1x (L14204)  kubelet rolling restart deployment=ingest reason=config-change"],["","      e.g. kubelet rolling restart deployment=ingest reason=config-change"]]}}},"node":{"story":"A feature flag set the session lifetime to 0. The cache stopped evicting and Node ran out of memory. The Redis timeouts came afterwards.","views":{"raw":{"cmd":"tail -n 40 checkout-api.jsonl","size":"50,000 lines, 4.6 MiB, about 1.2 million tokens in full","lines":[["","{\"time\":\"2026-12-29T17:54:36.172Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 9/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.187Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 6/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.205Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.232Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 5/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.258Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 1/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.267Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 2/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.278Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.306Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 2/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.320Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 4/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.328Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.339Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 3/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.358Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 9/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.370Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 6/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.390Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 9/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.409Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 9/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.420Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 5/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.442Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.451Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 7/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.478Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 5/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.504Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 3/10 in 400ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.533Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 7/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.548Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 6/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.550Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 1/10 in 400ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.562Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 9/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.576Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.596Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 10/10 in 400ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.599Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 3/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.601Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 7/10 in 400ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.613Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 1/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.637Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 7/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.666Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 2/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.671Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 10/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.693Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.706Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 10/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.736Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 5/10 in 200ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.748Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 8/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.759Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 10/10 in 800ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.761Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 4/10 in 400ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.780Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 3/10 in 1600ms\"}"],["","{\"time\":\"2026-12-29T17:54:36.793Z\",\"level\":\"warn\",\"msg\":\"redis ETIMEDOUT, retry 5/10 in 400ms\"}"]]},"llm":{"cmd":"zlog --llm checkout-api.jsonl","size":"24 lines, 1,825 bytes, about 456 tokens","lines":[["s","zlog checkout-api.jsonl  (4.6 MiB | 50000 lines -> 50000 events -> 8 templates)"],["","span: 2026-12-29T17:40:00.038Z .. 2026-12-29T17:54:36.793Z (876.8s)  vol:[▆▅▆▅▅▇▇▆█▆█▆▆█▆▅]  err:[·····█·██·█·██··]"],["","levels: FATAL=5 ERROR=1 WARN=27838 INFO=22156 DEBUG=0 OTHER=0  (~22628 distinct msgs)"],["h","first_failure: L14205 @ 2026-12-29T17:45:06.152Z [ERROR] (after 14204 healthy events): RangeError: session cache exceeded 262144 entries"],["s","  |0: RangeError: session cache exceeded 262144 entries"],["s","  |1:     at SessionCache.set (/srv/api/cache.js:57:13)"],["s","  |2:     at attachSession (/srv/api/middleware/session.js:31:9)"],["s","  |3:     at Layer.handle (/srv/api/node_modules/express/lib/router/layer.js:95:5)"],["","templates (ranked by root-cause signal):"],["s","   T1       1x ERROR stacktrace   L14205  RangeError: session cache exceeded \u003cNUM> entries"],["","      e.g. RangeError: session cache exceeded 262144 entries"],["s","   T2       5x FATAL fatal        L20205  JavaScript heap out of memory: Reached heap limit Allocation failed"],["s","   T3       1x WARN rare_anomaly L14204  session eviction disabled, ttl=\u003cNUM>"],["","      e.g. session eviction disabled, ttl=0"],["","   T4   20868x WARN retry_storm  L14207  redis ETIMEDOUT, retry \u003c*> in \u003cDUR>"],["","      e.g. redis ETIMEDOUT, retry 8/10 in 800ms"],["","   T5    6969x WARN retry_storm  L14209  upstream payments \u003cNUM>, circuit open for \u003cDUR>"],["","      e.g. upstream payments 503, circuit open for 163ms"],["s","   T6       1x INFO rare_state   L14203  feature flag session_ttl changed from \u003cNUM> to \u003cNUM>"],["","      e.g. feature flag session_ttl changed from 900 to 0"],["","   T7   17696x INFO heartbeat    L1      GET \u003cPATH> \u003cNUM> \u003cDUR>"],["","      e.g. GET /api/orders/8917 200 36ms"],["","   T8    4459x INFO heartbeat    L2      session cache size=\u003cNUM> entries heap=\u003cSIZE>"],["","      e.g. session cache size=903 entries heap=180MB"]]},"around":{"cmd":"zlog around L14205 checkout-api.jsonl","size":"30 lines, 2,133 bytes, about 533 tokens","lines":[["s","zlog around line 14205 (2026-12-29T17:45:06.152Z):"],["","    [... 17 background events omitted (e.g. GET /api/orders/82598 200 9ms) ...]"],["","    L14202  17:45:06.130Z [INFO] GET /api/orders/66929 200 6ms"],["s","    L14203  17:45:06.139Z [INFO] feature flag session_ttl changed from 900 to 0"],["s","    L14204  17:45:06.148Z [WARN] session eviction disabled, ttl=0"],["h",">>> L14205  17:45:06.152Z [ERROR] RangeError: session cache exceeded 262144 entries"],["s","       | RangeError: session cache exceeded 262144 entries"],["s","       |     at SessionCache.set (/srv/api/cache.js:57:13)"],["s","       |     at attachSession (/srv/api/middleware/session.js:31:9)"],["s","       |     at Layer.handle (/srv/api/node_modules/express/lib/router/layer.js:95:5)"],["","    L14206  17:45:06.180Z [INFO] session cache size=43515 entries heap=337MB"],["","    L14207  17:45:06.196Z [WARN] redis ETIMEDOUT, retry 8/10 in 800ms"],["","    L14208  17:45:06.198Z [WARN] redis ETIMEDOUT, retry 6/10 in 800ms"],["","    L14209  17:45:06.221Z [WARN] upstream payments 503, circuit open for 163ms"],["","    L14210  17:45:06.242Z [WARN] redis ETIMEDOUT, retry 7/10 in 1600ms"],["","    L14211  17:45:06.259Z [INFO] GET /api/orders/16134 200 27ms"],["","    L14212  17:45:06.279Z [WARN] redis ETIMEDOUT, retry 3/10 in 200ms"],["","    L14213  17:45:06.302Z [WARN] upstream payments 503, circuit open for 224ms"],["","    L14214  17:45:06.330Z [INFO] session cache size=43539 entries heap=337MB"],["","    L14215  17:45:06.336Z [WARN] redis ETIMEDOUT, retry 8/10 in 800ms"],["","    L14216  17:45:06.343Z [INFO] GET /api/orders/80414 200 12ms"],["","    L14217  17:45:06.355Z [WARN] upstream payments 503, circuit open for 804ms"],["","    L14218  17:45:06.376Z [INFO] GET /api/orders/73236 200 27ms"],["","    L14219  17:45:06.379Z [WARN] redis ETIMEDOUT, retry 6/10 in 800ms"],["","    L14220  17:45:06.394Z [WARN] redis ETIMEDOUT, retry 2/10 in 1600ms"],["","    L14221  17:45:06.420Z [WARN] upstream payments 503, circuit open for 894ms"],["","    L14222  17:45:06.449Z [INFO] GET /api/orders/25646 200 15ms"],["","    L14223  17:45:06.474Z [WARN] redis ETIMEDOUT, retry 5/10 in 200ms"],["","    L14224  17:45:06.496Z [WARN] redis ETIMEDOUT, retry 7/10 in 200ms"],["","    L14225  17:45:06.520Z [WARN] upstream payments 503, circuit open for 336ms"]]},"diff":{"cmd":"zlog diff checkout-api-good.jsonl checkout-api.jsonl","size":"14 lines, 1,194 bytes, about 298 tokens","lines":[["s","zlog diff: checkout-api-good.jsonl (41000 events) -> checkout-api.jsonl (50000 events)  [2 unchanged templates hidden]"],["h","  + NEW [FATAL] new_failure       5x (L20205)  JavaScript heap out of memory: Reached heap limit Allocation failed"],["","      e.g. JavaScript heap out of memory: Reached heap limit Allocation failed"],["h","  + NEW [ERROR] new_failure       1x (L14205)  RangeError: session cache exceeded \u003cNUM> entries"],["","      e.g. RangeError: session cache exceeded 262144 entries RangeError: session cache exceeded 262144 entries     at Se…"],["","  + NEW [WARN] new_failure   20868x (L14207)  redis ETIMEDOUT, retry \u003c*> in \u003cDUR>"],["","      e.g. redis ETIMEDOUT, retry 8/10 in 800ms"],["","  + NEW [WARN] new_failure    6969x (L14209)  upstream payments \u003cNUM>, circuit open for \u003cDUR>"],["","      e.g. upstream payments 503, circuit open for 163ms"],["s","  + NEW [WARN] new_failure       1x (L14204)  session eviction disabled, ttl=\u003cNUM>"],["","      e.g. session eviction disabled, ttl=0"],["s","  - MISSING [INFO] (1x in good -> 0x in bad)  graceful shutdown complete, drained \u003cNUM> sockets"],["s","  + NEW [INFO] new_template      1x (L14203)  feature flag session_ttl changed from \u003cNUM> to \u003cNUM>"],["","      e.g. feature flag session_ttl changed from 900 to 0"]]}}},"go":{"story":"The shard map was published before it finished loading. The first lookup hit nil and panicked, and 22,314 retries followed.","views":{"raw":{"cmd":"tail -n 40 shard-router.log","size":"50,000 lines, 3.5 MiB, about 930,000 tokens in full","lines":[["","2026/12/29 21:19:35 WARN router: shard=5 unavailable, retrying attempt=5"],["","2026/12/29 21:19:35 WARN router: shard=19 unavailable, retrying attempt=2"],["","2026/12/29 21:19:35 WARN router: shard=5 unavailable, retrying attempt=5"],["","2026/12/29 21:19:35 WARN router: shard=5 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=0 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=16 unavailable, retrying attempt=3"],["","2026/12/29 21:19:36 WARN router: shard=8 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=23 unavailable, retrying attempt=1"],["","2026/12/29 21:19:36 WARN router: shard=15 unavailable, retrying attempt=8"],["","2026/12/29 21:19:36 WARN router: shard=25 unavailable, retrying attempt=1"],["","2026/12/29 21:19:36 WARN router: shard=10 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=11 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=3 unavailable, retrying attempt=8"],["","2026/12/29 21:19:36 WARN router: shard=20 unavailable, retrying attempt=3"],["","2026/12/29 21:19:36 WARN router: shard=28 unavailable, retrying attempt=7"],["","2026/12/29 21:19:36 WARN router: shard=23 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=15 unavailable, retrying attempt=7"],["","2026/12/29 21:19:36 WARN router: shard=4 unavailable, retrying attempt=2"],["","2026/12/29 21:19:36 WARN router: shard=28 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=30 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=4 unavailable, retrying attempt=2"],["","2026/12/29 21:19:36 WARN router: shard=29 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=18 unavailable, retrying attempt=3"],["","2026/12/29 21:19:36 WARN router: shard=12 unavailable, retrying attempt=7"],["","2026/12/29 21:19:36 WARN router: shard=8 unavailable, retrying attempt=7"],["","2026/12/29 21:19:36 WARN router: shard=29 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=19 unavailable, retrying attempt=7"],["","2026/12/29 21:19:36 WARN router: shard=20 unavailable, retrying attempt=3"],["","2026/12/29 21:19:36 WARN router: shard=26 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=16 unavailable, retrying attempt=8"],["","2026/12/29 21:19:36 WARN router: shard=11 unavailable, retrying attempt=2"],["","2026/12/29 21:19:36 WARN router: shard=1 unavailable, retrying attempt=6"],["","2026/12/29 21:19:36 WARN router: shard=0 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=14 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=24 unavailable, retrying attempt=1"],["","2026/12/29 21:19:36 WARN router: shard=30 unavailable, retrying attempt=8"],["","2026/12/29 21:19:36 WARN router: shard=8 unavailable, retrying attempt=4"],["","2026/12/29 21:19:36 WARN router: shard=16 unavailable, retrying attempt=5"],["","2026/12/29 21:19:36 WARN router: shard=1 unavailable, retrying attempt=6"],["","2026/12/29 21:19:36 WARN router: shard=24 unavailable, retrying attempt=5"]]},"llm":{"cmd":"zlog --llm shard-router.log","size":"26 lines, 1,967 bytes, about 491 tokens","lines":[["s","zlog shard-router.log  (3.5 MiB | 50000 lines -> 49991 events -> 9 templates)"],["","span: 2026-12-29T21:05:00.000Z .. 2026-12-29T21:19:36.000Z (876.0s)  vol:[▆▅▆▅▅▇▆▆█▆█▆▆█▆▅]  err:[·······██·█·██··]"],["","levels: FATAL=1 ERROR=5 WARN=27845 INFO=22140 DEBUG=0 OTHER=0  (~19774 distinct msgs)"],["h","first_failure: L14205 [FATAL] (after 14204 healthy events): runtime error: invalid memory address or nil pointer dereference"],["s","  |0: [signal SIGSEGV: segmentation violation code=0x1 addr=0x18 pc=0x6f2a41]"],["s","  |1: goroutine 4182 [running]:"],["s","  |2: main.(*ShardMap).Lookup(0x0, 0x1f)"],["s","  |3:  /src/router/shardmap.go:73 +0x21"],["","templates (ranked by root-cause signal):"],["s","   T1       1x FATAL stacktrace   L14205  runtime error: invalid memory address or nil pointer dereference"],["s","   T2       5x ERROR error        L20214  supervisor: router exited code=\u003cNUM>, restart=\u003cNUM>"],["","      e.g. supervisor: router exited code=2, restart=1"],["s","   T3       1x WARN rare_anomaly L14204  shardmap: epoch=\u003cNUM> published before load finished, map=nil"],["","      e.g. shardmap: epoch=77 published before load finished, map=nil"],["","   T4   22314x WARN retry_storm  L14215  router: shard=\u003cNUM> unavailable, retrying attempt=\u003cNUM>"],["","      e.g. router: shard=6 unavailable, retrying attempt=2"],["","   T5    5530x WARN retry_storm  L14219  gossip: peer \u003cIP> marked suspect"],["","      e.g. gossip: peer 10.8.1.137:7946 marked suspect"],["s","   T6       1x INFO rare_state   L14203  shardmap: rebalance started epoch=\u003cNUM> moving=\u003cNUM>"],["","      e.g. shardmap: rebalance started epoch=77 moving=12"],["","   T7   18836x INFO heartbeat    L1      router: forwarded req=\u003cHEX> shard=\u003cNUM> dur=\u003cDUR>"],["","      e.g. router: forwarded req=8d7734fb88c771af shard=1 dur=28ms"],["","   T8    3293x INFO heartbeat    L3      health: shard=\u003cNUM> ok"],["","      e.g. health: shard=11 ok"],["","   T9      10x INFO background   L2828   router: forwarded req=\u003cNUM> shard=\u003cNUM> dur=\u003cDUR>"],["","      e.g. router: forwarded req=9423473757474168 shard=0 dur=30ms"]]},"around":{"cmd":"zlog around L14205 shard-router.log","size":"34 lines, 2,451 bytes, about 612 tokens","lines":[["s","zlog around line 14205:"],["","    [... 17 background events omitted (e.g. health: shard=17 ok) ...]"],["","    L14202  21:10:05.000Z [INFO] router: forwarded req=c1b40b9091664bf4 shard=13 dur=13ms"],["s","    L14203  21:10:05.000Z [INFO] shardmap: rebalance started epoch=77 moving=12"],["s","    L14204  21:10:05.000Z [WARN] shardmap: epoch=77 published before load finished, map=nil"],["h",">>> L14205  [FATAL] runtime error: invalid memory address or nil pointer dereference"],["s","       | [signal SIGSEGV: segmentation violation code=0x1 addr=0x18 pc=0x6f2a41]"],["s","       | goroutine 4182 [running]:"],["s","       | main.(*ShardMap).Lookup(0x0, 0x1f)"],["s","       |  /src/router/shardmap.go:73 +0x21"],["s","       | main.(*Router).Forward(0xc0001a4000, 0xc0007d2180)"],["s","       |  /src/router/router.go:148 +0x9c"],["s","       | created by main.(*Router).Serve in goroutine 1"],["s","       |  /src/router/router.go:96 +0x1d4"],["","    L14215  21:10:05.000Z [WARN] router: shard=6 unavailable, retrying attempt=2"],["","    L14216  21:10:05.000Z [INFO] router: forwarded req=5d3eca086761c595 shard=13 dur=12ms"],["","    L14217  21:10:05.000Z [WARN] router: shard=23 unavailable, retrying attempt=8"],["","    L14218  21:10:05.000Z [WARN] router: shard=30 unavailable, retrying attempt=1"],["","    L14219  21:10:05.000Z [WARN] gossip: peer 10.8.1.137:7946 marked suspect"],["","    L14220  21:10:05.000Z [INFO] router: forwarded req=82a1ec76335af92b shard=25 dur=21ms"],["","    L14221  21:10:05.000Z [WARN] router: shard=28 unavailable, retrying attempt=1"],["","    L14222  21:10:05.000Z [WARN] router: shard=6 unavailable, retrying attempt=1"],["","    L14223  21:10:05.000Z [WARN] router: shard=7 unavailable, retrying attempt=7"],["","    L14224  21:10:05.000Z [WARN] gossip: peer 10.8.1.109:7946 marked suspect"],["","    L14225  21:10:05.000Z [WARN] router: shard=10 unavailable, retrying attempt=7"],["","    L14226  21:10:05.000Z [WARN] router: shard=29 unavailable, retrying attempt=6"],["","    L14227  21:10:05.000Z [WARN] router: shard=25 unavailable, retrying attempt=7"],["","    L14228  21:10:05.000Z [WARN] router: shard=8 unavailable, retrying attempt=7"],["","    L14229  21:10:05.000Z [WARN] gossip: peer 10.8.0.197:7946 marked suspect"],["","    L14230  21:10:05.000Z [WARN] router: shard=26 unavailable, retrying attempt=6"],["","    L14231  21:10:05.000Z [WARN] router: shard=20 unavailable, retrying attempt=2"],["","    L14232  21:10:05.000Z [WARN] router: shard=3 unavailable, retrying attempt=5"],["","    L14233  21:10:06.000Z [WARN] router: shard=11 unavailable, retrying attempt=3"],["","    L14234  21:10:06.000Z [INFO] health: shard=19 ok"]]},"diff":{"cmd":"zlog diff shard-router-good.log shard-router.log","size":"14 lines, 1,234 bytes, about 308 tokens","lines":[["s","zlog diff: shard-router-good.log (41000 events) -> shard-router.log (49991 events)  [3 unchanged templates hidden]"],["h","  + NEW [FATAL] new_failure       1x (L14205)  runtime error: invalid memory address or nil pointer dereference"],["","      e.g. runtime error: invalid memory address or nil pointer dereference [signal SIGSEGV: segmentation violation code…"],["h","  + NEW [ERROR] new_failure       5x (L20214)  supervisor: router exited code=\u003cNUM>, restart=\u003cNUM>"],["","      e.g. supervisor: router exited code=2, restart=1"],["","  + NEW [WARN] new_failure   22314x (L14215)  router: shard=\u003cNUM> unavailable, retrying attempt=\u003cNUM>"],["","      e.g. router: shard=6 unavailable, retrying attempt=2"],["","  + NEW [WARN] new_failure    5530x (L14219)  gossip: peer \u003cIP> marked suspect"],["","      e.g. gossip: peer 10.8.1.137:7946 marked suspect"],["s","  + NEW [WARN] new_failure       1x (L14204)  shardmap: epoch=\u003cNUM> published before load finished, map=nil"],["","      e.g. shardmap: epoch=77 published before load finished, map=nil"],["s","  - MISSING [INFO] (1x in good -> 0x in bad)  shardmap: rebalance finished epoch=\u003cNUM> moved=\u003cNUM>"],["s","  + NEW [INFO] new_template      1x (L14203)  shardmap: rebalance started epoch=\u003cNUM> moving=\u003cNUM>"],["","      e.g. shardmap: rebalance started epoch=77 moving=12"]]}}}}</script>
+  <script>
+    (function () {
+      var $ = function (id) { return document.getElementById(id); };
+      var data = JSON.parse($("data").textContent);
+      var root = document.documentElement;
+
+      function pick(id, fn) {
+        var buttons = $(id).querySelectorAll("button");
+        buttons.forEach(function (b) {
+          b.addEventListener("click", function () { press(id, b); fn(b); });
+        });
+      }
+      function press(id, b) {
+        $(id).querySelectorAll("button").forEach(function (o) { o.setAttribute("aria-pressed", String(o === b)); });
+      }
+
+      function label() {
+        var dark = root.getAttribute("data-theme") === "dark";
+        $("theme").textContent = dark ? "Light" : "Dark";
+        $("theme").setAttribute("aria-label", "Switch to " + (dark ? "light" : "dark") + " theme");
+      }
+      $("theme").addEventListener("click", function () {
+        var t = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", t);
+        try { localStorage.setItem("zenlog-theme", t); } catch (_) {}
+        label();
+      });
+      label();
+
+      var note = $("note").textContent, timer;
+      function say(text, on) { $("note").textContent = text; $("note").classList.toggle("on", !!on); }
+      pick("os", function (b) {
+        clearTimeout(timer);
+        $("cmd").textContent = b.dataset.cmd;
+        note = b.dataset.note;
+        say(note);
+      });
+      $("copy").addEventListener("click", function () {
+        function done(ok) {
+          clearTimeout(timer);
+          say(ok ? "Copied. Paste it into your terminal." : "Selected. Press Ctrl or Cmd and C to copy.", true);
+          timer = setTimeout(function () { say(note); }, 2600);
+        }
+        function select() {
+          var r = document.createRange(), s = getSelection();
+          r.selectNodeContents($("cmd")); s.removeAllRanges(); s.addRange(r);
+          var ok = false;
+          try { ok = document.execCommand("copy"); } catch (_) {}
+          done(ok);
+        }
+        if (navigator.clipboard && window.isSecureContext) {
+          navigator.clipboard.writeText($("cmd").textContent).then(function () { done(true); }, select);
+        } else { select(); }
+      });
+
+      var scenario = "k8s", view = "llm";
+      var next = {
+        raw: ["llm", "Show the digest"],
+        llm: ["around", "Look around L14205"],
+        around: ["diff", "Compare with a good run"],
+        diff: ["raw", "Back to the raw log"]
+      };
+      function render() {
+        var s = data[scenario], v = s.views[view], out = $("out");
+        out.textContent = "";
+        v.lines.forEach(function (l) {
+          var e = document.createElement("span");
+          if (l[0]) e.className = l[0];
+          e.textContent = l[1] + "\n";
+          out.appendChild(e);
+        });
+        out.scrollLeft = 0;
+        out.scrollTop = view === "raw" ? out.scrollHeight : 0;
+        $("prompt").textContent = v.cmd;
+        $("size").firstElementChild.textContent = v.size;
+        $("story").textContent = view === "raw" ? "The last 40 lines are all retries. The cause is about 35,800 lines further up." : s.story;
+        $("next").textContent = next[view][1];
+      }
+      pick("scenario", function (b) { scenario = b.dataset.v; render(); });
+      pick("view", function (b) { view = b.dataset.v; render(); });
+      $("next").addEventListener("click", function () {
+        view = next[view][0];
+        press("view", $("view").querySelector('[data-v="' + view + '"]'));
+        render();
+      });
+      render();
+
+      var bench = {
+        "10": { names: ["zlog", "lnav -n"], time: [8.69, 194.01, "Up to 22x faster"], ram: [4.95, 37.26, "7.5x less memory"] },
+        "100": { names: ["zlog", "lnav -n"], time: [76.96, 1224.6, "16x faster"], ram: [5.12, 80.83, "16x less memory"] },
+        "1g": { names: ["Repeat run", "First run"], time: [0.39, 831.4, "Up to 2,130x faster when little was added"], ram: [3.5, 5.07, "About 5 MiB, even for a 1 GiB log"] }
+      };
+      var log = "10", metric = "time";
+      function draw() {
+        var b = bench[log], m = b[metric];
+        [0, 1].forEach(function (i) {
+          $("n" + i).textContent = b.names[i];
+          $("b" + i).style.width = (m[i] / m[1] * 100) + "%";
+          $("v" + i).textContent = m[i].toLocaleString("en-US", { minimumFractionDigits: m[i] > 200 ? 1 : 2 }) + (metric === "time" ? " ms" : " MiB");
+        });
+        $("result").textContent = m[2];
+      }
+      pick("log", function (b) { log = b.dataset.v; draw(); });
+      pick("metric", function (b) { metric = b.dataset.v; draw(); });
+      draw();
+
+      pick("load", function (b) {
+        Array.prototype.forEach.call($("workers").children, function (w, i) { w.classList.toggle("on", i < +b.dataset.n); });
+        $("load-note").textContent = b.dataset.t;
+      });
+    })();
+  </script>
+</body>
+</html>

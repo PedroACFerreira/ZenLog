@@ -1,29 +1,29 @@
 class Zenlog < Formula
   desc "Turns a huge log into a 30-line digest with the first failure on top"
   homepage "https://github.com/PedroACFerreira/ZenLog"
-  version "0.1.0"
+  version "0.1.1"
   license any_of: ["MIT", "Unlicense"]
 
-  # Official v0.1.0 release SHA-256 digests from SHA256SUMS.
+  # Official v0.1.1 release SHA-256 digests from SHA256SUMS.
   on_macos do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "9b29899a4873f2ef4ac0408383e402a52387d2b57afb1b44481d8da8e89e4238"
+      sha256 "f68b62b2e0e239afed737d45e01951d3d030f40f6db683e38fe2fc8738a1a85d"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "57ad68e155a56f689c38ebd05d15c0ba9d4e2a54c7ecc1e314693d8a0c3d5c17"
+      sha256 "29ee4cc14088fdd11956ae8854833903dc2c3273520ee92929a6458687d77d97"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "872a1bfc0341077594c535b85f0f28f9bb5be30a38e3c0e349b0bd127689a5ce"
+      sha256 "54014d6d24516147facb7f2309d0ee2a3ae048e6db8a035e57905dd6cf50151c"
     end
     on_intel do
       url "https://github.com/PedroACFerreira/ZenLog/releases/download/v#{version}/zenlog-#{version}-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "7f3f4fb09900a72a40568a9d9959113c384da9373f712005150e5c49f3d83d5e"
+      sha256 "9dc3d77b2faa9902f8892ac3a79ca7ac7b3a1a62691ae711241a91a926df115f"
     end
   end
 

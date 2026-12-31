@@ -44,7 +44,15 @@ fn around_collapses_background_noise_and_focuses_crash() {
         None,
     );
     let mut raw_out = Vec::new();
-    let hits = emit_raw_template_matches(&digest, "T1", &log_path, 5, &mut raw_out).unwrap();
+    let hits = emit_raw_template_matches(
+        &digest,
+        "T1",
+        &log_path,
+        &ScanFilter::default(),
+        5,
+        &mut raw_out,
+    )
+    .unwrap();
     assert!(hits >= 1);
     let raw_s = String::from_utf8(raw_out).unwrap();
     assert!(raw_s.contains("database deadlock"));

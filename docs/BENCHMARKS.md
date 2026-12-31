@@ -4,7 +4,7 @@ All measurements were recorded on an AMD Ryzen 9 9950X3D (16 cores, 32 threads, 
 
 ## 1. Engine Overhaul: Initial `v0.1.0` vs Overhauled SIMD Engine
 
-Replacing per-token stack zeroing (`2,880 B` -> compact `10 B` `u16`-offset `TokPiece` descriptors), runtime substring compilation, `2.25x` overlapping `pread` amplification (`copy_within` sliding window -> `1.00x` read amplification), dead zero-allocation stitcher fast-path state, and `xxh3` token hashing (`rapid_hash64` folded `mulx` + L1 signature cache + AVX-512 pure-ASCII/ANSI chunk flags + `AtomicU64` civil-date cache) multiplied `zlog` throughput across every format while cutting Peak RSS even further:
+Replacing per-token stack zeroing (`2,880 B` -> compact `10 B` `u16`-offset `TokPiece` descriptors), runtime substring compilation, `2.25x` overlapping `pread` amplification (`copy_within` sliding window -> `1.00x` read amplification), dead zero-allocation stitcher fast-path state, and `xxh3` token hashing (`rapid_hash64` folded `mulx` + L1 signature cache + AVX-512 pure-ASCII/ANSI chunk flags + stateless `2000..=2099` month-offset lookup) multiplied `zlog` throughput across every format while cutting Peak RSS even further:
 
 | Workload | Initial `v0.1.0` | Overhauled Engine | Speedup | Instructions Retired | Peak RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -29,7 +29,7 @@ All competitor tools below were benchmarked back-to-back in the exact same sessi
 | `lnav 0.14.1` (`lnav -n -q`) | Headless log index & timestamp scan | 1,250.13 ms (1,125.93 ms) | 1,682.85 ms | 24,565.7M | 139.18 MiB | **3.34x slower, 42.6x more RAM** |
 | *`ripgrep` / `zrg 16.2` (`rg -c ERROR`)* | *Unparsed SIMD substring count only (reference lower bound)* | *10.19 ms (8.47 ms)* | *65.76 ms* | *53.0M* | *9.22 MiB* | *Raw grep lower bound* |
 
-*(On an unloaded workstation, `zlog` cold-scans `10 MiB` in `8.69 ms` vs `194.01 ms` for `lnav -n` — `22.3x` faster — and `1 GiB` in `357.5 ms` cold / `0.34–0.48 ms` on repeat runs — up to `2,600x–3,000x` faster on tailed logs.)*
+*(On an unloaded workstation, `zlog` cold-scans `10 MiB` in `8.69 ms` vs `194.01 ms` and `35.4 MiB` (`35 MiB`) Peak RSS for `lnav -n` — `22.3x` faster, spanning `35–139 MiB` across `10–256 MiB` — and `1 GiB` in `357.5 ms` cold / `0.39 ms` median (`0.34–0.48 ms`) on repeat runs — up to `2,600x–3,000x` faster on tailed logs.)*
 
 ### B. `128 MiB` Structured Application JSONL Log (`1.05M` JSON records, cold)
 
@@ -50,7 +50,7 @@ All competitor tools below were benchmarked back-to-back in the exact same sessi
 
 ## 3. Adversarial Peak RSS Verification (`< 12 MiB` Hard Ceiling)
 
-Even on worst-case pathological inputs at `-j 16`, `zlog` stays strictly below `12 MiB` Peak RSS:
+Even on worst-case pathological inputs at the maximum explicit worker count (`-j 8`), `zlog` stays strictly below `12 MiB` Peak RSS:
 
 - `150 MiB` chaos log cycling `900` distinct multi-token templates: **`4.76 MiB` Peak RSS**
 - `500`-file directory scan (`60,000` error events across 500 shards): **`2.00–10.48 MiB` Peak RSS**

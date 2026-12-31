@@ -48,6 +48,27 @@ impl Hll10 {
             raw.round() as u64
         }
     }
+
+    #[inline]
+    pub fn estimate_capped(&self, max: u64) -> u64 {
+        self.estimate().min(max)
+    }
+}
+
+#[inline]
+pub(crate) fn bucket_index(ts_ms: i64, min_ms: i64, span_ms: i64, max_idx: usize) -> usize {
+    let delta = if ts_ms <= min_ms { 0 } else { ts_ms.abs_diff(min_ms) };
+    let span_u = span_ms.max(1) as u64;
+    let idx =
+        if span_u.is_power_of_two() { delta >> span_u.trailing_zeros() } else { delta / span_u };
+    idx.min(max_idx as u64) as usize
+}
+
+#[inline]
+pub(crate) fn rescaled_pow2_span(min_ms: i64, max_ms: i64, cur_span_ms: i64, slots: u64) -> i64 {
+    let diff = if max_ms <= min_ms { 0 } else { max_ms.abs_diff(min_ms) };
+    let raw = diff.div_ceil(slots).max(cur_span_ms.max(1) as u64);
+    (raw.checked_next_power_of_two().unwrap_or(1 << 62)) as i64
 }
 
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -103,12 +124,9 @@ pub struct TimelineCliff {
 impl TimeHistogram {
     pub fn record(&mut self, ts_ms: i64, is_error: bool) {
         if !self.seeded {
-            self.seeded = true;
-            self.min_ts_ms = ts_ms;
-            self.max_ts_ms = ts_ms;
-            self.bucket_ms = 1_024;
-            self.events[0] = 1;
-            self.errors[0] = u64::from(is_error);
+            (self.seeded, self.min_ts_ms, self.max_ts_ms, self.bucket_ms) =
+                (true, ts_ms, ts_ms, 1_024);
+            (self.events[0], self.errors[0]) = (1, u64::from(is_error));
             return;
         }
         if ts_ms < self.min_ts_ms {
@@ -117,13 +135,7 @@ impl TimeHistogram {
             self.rebase(self.min_ts_ms, ts_ms);
         }
         self.max_ts_ms = self.max_ts_ms.max(ts_ms);
-        let delta = (ts_ms - self.min_ts_ms).max(0) as u64;
-        let b_u = self.bucket_ms.max(1) as u64;
-        let idx = if b_u.is_power_of_two() {
-            (delta >> b_u.trailing_zeros()).min(63) as usize
-        } else {
-            (delta / b_u).min(63) as usize
-        };
+        let idx = bucket_index(ts_ms, self.min_ts_ms, self.bucket_ms, 63);
         self.events[idx] += 1;
         self.errors[idx] += u64::from(is_error);
     }
@@ -134,7 +146,7 @@ impl TimeHistogram {
                 let mid = src_min
                     .saturating_add((i as i64).saturating_mul(src_b))
                     .saturating_add(src_b / 2);
-                let dst = (((mid - self.min_ts_ms) / self.bucket_ms).clamp(0, 63)) as usize;
+                let dst = bucket_index(mid, self.min_ts_ms, self.bucket_ms, 63);
                 self.events[dst] += src_ev[i];
                 self.errors[dst] += src_er[i];
             }
@@ -142,9 +154,7 @@ impl TimeHistogram {
     }
 
     fn rebase(&mut self, new_min: i64, new_max: i64) {
-        let span = new_max.saturating_sub(new_min).max(1);
-        let raw_b = ((span + 63) / 64).max(self.bucket_ms).max(1) as u64;
-        let new_b = (raw_b.checked_next_power_of_two().unwrap_or(1 << 62)) as i64;
+        let new_b = rescaled_pow2_span(new_min, new_max, self.bucket_ms, 64);
         let (old_min, old_b, old_ev, old_er) =
             (self.min_ts_ms, self.bucket_ms, self.events, self.errors);
         (self.min_ts_ms, self.max_ts_ms, self.bucket_ms) =
@@ -164,8 +174,8 @@ impl TimeHistogram {
         let (true_max, new_min) =
             (self.max_ts_ms.max(other.max_ts_ms), self.min_ts_ms.min(other.min_ts_ms));
         let new_max = true_max
-            .max(self.min_ts_ms.saturating_add(self.bucket_ms * 64))
-            .max(other.min_ts_ms.saturating_add(other.bucket_ms * 64));
+            .max(self.min_ts_ms.saturating_add(self.bucket_ms.saturating_mul(64)))
+            .max(other.min_ts_ms.saturating_add(other.bucket_ms.saturating_mul(64)));
         self.rebase(new_min, new_max);
         self.max_ts_ms = true_max;
         self.absorb_buckets(other.min_ts_ms, other.bucket_ms, &other.events, &other.errors);
@@ -200,7 +210,7 @@ impl TimeHistogram {
         let mut push = |kind, idx: usize, detail| {
             cliffs.push(TimelineCliff {
                 kind,
-                at_ts_ms: self.min_ts_ms + (idx as i64) * b_ms,
+                at_ts_ms: self.min_ts_ms.saturating_add((idx as i64).saturating_mul(b_ms)),
                 detail,
             });
         };
@@ -226,7 +236,7 @@ impl TimeHistogram {
                 while i < last_used && self.events[i] == 0 {
                     i += 1;
                 }
-                let (gap_b, gap_ms) = (i - start, ((i - start) as i64) * b_ms);
+                let (gap_b, gap_ms) = (i - start, ((i - start) as i64).saturating_mul(b_ms));
                 if gap_b >= 2 && gap_ms >= 5_000 && i <= last_used && self.events[i] > 0 {
                     let s = gap_ms as f64 / 1000.0;
                     push(

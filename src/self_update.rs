@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,16 +14,19 @@ use std::{
 use crate::{
     auth::{sha256_hex_bytes, sha256_reader},
     sys::{
-        atomic_replace_file, atomic_write_private, cache_root_dir, checked_non_volatile_dir,
-        create_private_dir_all, env_abs_path, is_volatile_tmp_path, modified_within,
-        read_bounded_regular_file, user_home_dir,
+        atomic_replace_file, atomic_write_private, cache_root_dir, create_private_dir_all,
+        env_abs_path, env_bool, is_volatile_tmp_path, modified_within, open_private_ro,
+        open_private_rw, parse_bool, read_bounded_regular_file, user_home_dir,
     },
 };
 
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STAMP: &str = "autoupdate.stamp";
+const BACKOFF_STAMP: &str = "autoupdate.backoff";
+const LAST_ERROR_FILE: &str = "autoupdate.last_error";
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const FAILURE_BACKOFF: Duration = Duration::from_secs(3600);
 const STALE_AFTER: Duration = Duration::from_secs(600);
 const EXE: &str = env::consts::EXE_SUFFIX;
 const TARGETS: &str = "x86_64-unknown-linux-musl x86_64-unknown-linux-gnu \
@@ -50,37 +53,46 @@ fn curl_bin() -> PathBuf {
 
 #[cfg(windows)]
 fn powershell_bin() -> PathBuf {
-    win_sys32(r"System32\WindowsPowerShell\v1.0\powershell.exe")
-}
-
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" | "enable" | "enabled" => Some(true),
-        "0" | "false" | "off" | "no" | "disable" | "disabled" => Some(false),
-        _ => None,
+    let ps5 = win_sys32(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if ps5.is_file() {
+        return ps5;
     }
+    crate::around_diff::find_companion_bin("pwsh")
+        .or_else(|| {
+            env_abs_path("ProgramFiles")
+                .map(|p| p.join(r"PowerShell\7\pwsh.exe"))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or(ps5)
 }
 
-fn env_bool(k: &str) -> Option<bool> {
-    parse_bool(&env::var_os(k)?.to_string_lossy())
-}
-
-pub fn zlog_config_dir() -> Option<PathBuf> {
+fn raw_zlog_config_dir() -> Option<PathBuf> {
     if crate::sys::is_elevated_setid() {
         return None;
     }
-    if let Some(d) = env_abs_path("ZLOG_CONFIG_DIR").and_then(checked_non_volatile_dir) {
-        return Some(d);
+    if env::var_os("ZLOG_CONFIG_DIR").is_some_and(|v| !v.is_empty()) {
+        return env_abs_path("ZLOG_CONFIG_DIR");
     }
     #[cfg(windows)]
-    if let Some(a) =
-        env_abs_path("APPDATA").map(|p| p.join("zlog")).and_then(checked_non_volatile_dir)
+    if let Some(a) = env_abs_path("APPDATA").map(|p| p.join("zlog"))
+        && crate::sys::checked_config_dir(a.clone()).is_some()
     {
         return Some(a);
     }
     let base =
         env_abs_path("XDG_CONFIG_HOME").or_else(|| Some(user_home_dir()?.join(".config")))?;
-    checked_non_volatile_dir(base.join("zlog"))
+    Some(base.join("zlog"))
+}
+
+pub fn zlog_config_dir() -> Option<PathBuf> {
+    raw_zlog_config_dir().and_then(crate::sys::checked_config_dir)
+}
+
+pub fn is_config_dir_symlinked() -> bool {
+    let Some(raw) = raw_zlog_config_dir() else {
+        return true;
+    };
+    fs::symlink_metadata(&raw).is_ok_and(|m| crate::sys::is_symlink_or_junction(&m))
 }
 
 pub fn autoupdate_config_path() -> Option<PathBuf> {
@@ -97,18 +109,25 @@ fn autoupdate_policy() -> (bool, &'static str) {
         return (on, "ZLOG_AUTO_UPDATE");
     }
     let Some(cfg) = autoupdate_config_path() else { return (false, "no config directory") };
-    match read_bounded_regular_file(&cfg, 256) {
-        Ok(b) => parse_bool(&String::from_utf8_lossy(&b))
-            .map_or((false, "unrecognized config file"), |on| (on, "config file")),
-        Err(e) if e.kind() == ErrorKind::NotFound => (true, "default"),
-        Err(_) => (false, "unreadable config file"),
+    match fs::symlink_metadata(&cfg) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return (true, "default"),
+        Err(_) => return (false, "unreadable config file"),
+        Ok(_) => {}
     }
+    let Some(f) = crate::sys::open_trusted_config_ro(&cfg) else {
+        return (false, "unreadable config file");
+    };
+    let mut b = Vec::new();
+    if f.take(257).read_to_end(&mut b).is_err() || b.len() > 256 {
+        return (false, "unreadable config file");
+    }
+    parse_bool(&String::from_utf8_lossy(&b))
+        .map_or((false, "unrecognized config file"), |on| (on, "config file"))
 }
 
 pub fn is_package_managed_binary(exe: &Path) -> bool {
-    const PRE: &str = "/nix/store/ /opt/homebrew/ /usr/bin/ /bin/ /sbin/ /usr/sbin/";
-    const SUB: &str =
-        "/cellar/ /.cargo/bin/ /cargo/bin/ /scoop/apps/ /scoop/shims/ /chocolatey/ /winget/";
+    const PRE: &str = "/nix/store/ /opt/homebrew/ /home/linuxbrew/ /usr/local/cellar/ /snap/ /usr/bin/ /bin/ /sbin/ /usr/sbin/";
+    const SUB: &str = "/cellar/ /snap/ /.cargo/bin/ /cargo/bin/ /scoop/apps/ /scoop/shims/ /chocolatey/ /microsoft/winget/ /winget/";
     let c = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     let s = c.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     let cargo_pkg = c
@@ -127,6 +146,16 @@ fn is_build_artifact(exe: &Path) -> bool {
         || exe.parent().is_some_and(|p| p.join("deps").is_dir() && p.join(".fingerprint").is_dir())
 }
 
+pub fn autoupdate_last_error() -> Option<String> {
+    let root = cache_root_dir()?;
+    let (f, _) = open_private_ro(&root.join(LAST_ERROR_FILE))?;
+    let mut raw = Vec::new();
+    f.take(1025).read_to_end(&mut raw).ok().filter(|_| raw.len() <= 1024)?;
+    let s = crate::sys::sanitize_tty_str(&String::from_utf8_lossy(&raw), true);
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub fn doctor_autoupdate_summary(exe: &Path) -> String {
     if is_package_managed_binary(exe) {
         return "off (installed by a package manager; update through it)".into();
@@ -134,12 +163,19 @@ pub fn doctor_autoupdate_summary(exe: &Path) -> String {
     if is_build_artifact(exe) {
         return "off (local build output)".into();
     }
-    match autoupdate_policy() {
+    if !has_prebuilt_host_target() {
+        return "off (source build; no prebuilt release archive for this host)".into();
+    }
+    let mut base = match autoupdate_policy() {
         (true, why) => format!(
             "on ({why}; checks GitHub Releases every 24h, `zlog --auto-update off` to stop)"
         ),
         (false, why) => format!("off ({why}; `zlog --auto-update on` to enable)"),
+    };
+    if let Some(err) = autoupdate_last_error() {
+        let _ = write!(base, "; last_error: {err}");
     }
+    base
 }
 
 pub fn run_autoupdate_cli(args: &[OsString]) -> Result<String, (u8, String)> {
@@ -149,24 +185,27 @@ pub fn run_autoupdate_cli(args: &[OsString]) -> Result<String, (u8, String)> {
         [one] => one.to_string_lossy(),
         _ => return Err((2, USAGE.into())),
     };
-    let cfg =
-        autoupdate_config_path().ok_or_else(|| (1, "cannot resolve config directory".into()))?;
-    let shown = cfg.display();
     let on = match mode.as_ref() {
         "on" => true,
         "off" => false,
         "status" => {
             let exe = env::current_exe().unwrap_or_default();
             let sum = doctor_autoupdate_summary(&fs::canonicalize(&exe).unwrap_or(exe));
+            let shown = autoupdate_config_path()
+                .map_or_else(|| "<unavailable>".into(), |p| p.display().to_string());
             return Ok(format!("zlog auto-update: {sum}\n  config file: {shown}"));
         }
         _ => return Err((2, USAGE.into())),
     };
+    let cfg =
+        autoupdate_config_path().ok_or_else(|| (1, "cannot resolve config directory".into()))?;
+    let shown = cfg.display();
     let body: &[u8] = if on { b"on\n" } else { b"off\n" };
     atomic_write_private(&cfg, "cfg", body)
         .map_err(|e| (1, format!("cannot write {shown}: {e}")))?;
     if let Some(root) = cache_root_dir().filter(|_| on) {
         let _ = fs::remove_file(root.join(STAMP));
+        let _ = fs::remove_file(root.join(BACKOFF_STAMP));
     }
     let (mut msg, (eff, why)) =
         (format!("zlog auto-update turned {mode} ({shown})"), autoupdate_policy());
@@ -176,12 +215,22 @@ pub fn run_autoupdate_cli(args: &[OsString]) -> Result<String, (u8, String)> {
     Ok(msg)
 }
 
-fn touch_stamp(root: &Path) -> bool {
+fn touch_named_stamp(root: &Path, name: &str) -> bool {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    atomic_write_private(&root.join(STAMP), "stamp", format!("{now}\n").as_bytes()).is_ok()
+    create_private_dir_all(root)
+        .and_then(|()| open_private_rw(&root.join(name), true))
+        .and_then(|mut f| io::Write::write_all(&mut f, format!("{now}\n").as_bytes()))
+        .is_ok()
 }
 
-fn claim_daily_slot(root: &Path) -> bool {
+struct UpdateLockGuard(PathBuf);
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_update_lock(root: &Path) -> Option<UpdateLockGuard> {
     let lock = root.join("autoupdate.lock");
     if modified_within(&lock, STALE_AFTER) == Some(false) {
         let _ = fs::remove_file(&lock);
@@ -190,22 +239,36 @@ fn claim_daily_slot(root: &Path) -> bool {
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    if create_private_dir_all(root).is_err() || opts.open(&lock).is_err() {
+    create_private_dir_all(root).ok()?;
+    opts.open(&lock).ok()?;
+    Some(UpdateLockGuard(lock))
+}
+
+fn claim_background_slot(root: &Path, mark_24h: bool) -> bool {
+    let Some(_guard) = acquire_update_lock(root) else { return false };
+    if modified_within(&root.join(STAMP), CHECK_INTERVAL) == Some(true)
+        || modified_within(&root.join(BACKOFF_STAMP), FAILURE_BACKOFF) == Some(true)
+    {
         return false;
     }
-    let won = modified_within(&root.join(STAMP), CHECK_INTERVAL) != Some(true) && touch_stamp(root);
-    let _ = fs::remove_file(&lock);
-    won
+    touch_named_stamp(root, if mark_24h { STAMP } else { BACKOFF_STAMP })
 }
 
 pub fn maybe_spawn_background_autoupdate() {
     const SKIP: &str =
         "CI RUST_TEST_THREADS NEXTEST NEXTEST_RUN_ID CARGO_MANIFEST_DIR ZLOG_AUTOUPDATE_CHILD";
-    if cfg!(test) || cfg!(not(any(unix, windows))) || env_bool("ZLOG_OFFLINE") == Some(true) {
+    if cfg!(test)
+        || cfg!(not(any(unix, windows)))
+        || env_bool("ZLOG_OFFLINE") == Some(true)
+        || env_bool("ZLOG_NO_AUTO_UPDATE") == Some(true)
+        || env_bool("ZLOG_AUTO_UPDATE") == Some(false)
+        || !has_prebuilt_host_target()
+    {
         return;
     }
     let Some(root) = cache_root_dir() else { return };
     if modified_within(&root.join(STAMP), CHECK_INTERVAL) == Some(true)
+        || modified_within(&root.join(BACKOFF_STAMP), FAILURE_BACKOFF) == Some(true)
         || SKIP.split_ascii_whitespace().any(|k| env::var_os(k).is_some())
     {
         return;
@@ -213,7 +276,7 @@ pub fn maybe_spawn_background_autoupdate() {
     let exe = env::current_exe().ok().map(|e| fs::canonicalize(&e).unwrap_or(e));
     if !autoupdate_policy().0 || exe.as_deref().is_none_or(is_package_managed_binary) {
         if env_bool("ZLOG_NO_AUTO_UPDATE") != Some(true) && env_bool("ZLOG_AUTO_UPDATE").is_none() {
-            let _ = claim_daily_slot(&root);
+            let _ = claim_background_slot(&root, true);
         }
         return;
     }
@@ -224,11 +287,11 @@ pub fn maybe_spawn_background_autoupdate() {
         let dir = exe.parent().and_then(|d| std::ffi::CString::new(d.as_os_str().as_bytes()).ok());
         let unwritable = dir.is_none_or(|p| unsafe { libc::access(p.as_ptr(), libc::W_OK) } != 0);
         if unwritable || fs::metadata(&exe).map(|m| m.uid()).ok() != Some(crate::sys::euid()) {
-            let _ = claim_daily_slot(&root);
+            let _ = claim_background_slot(&root, true);
             return;
         }
     }
-    if !claim_daily_slot(&root) {
+    if !claim_background_slot(&root, false) {
         return;
     }
     let mut cmd = Command::new(exe);
@@ -244,7 +307,7 @@ pub fn maybe_spawn_background_autoupdate() {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0200);
-        crate::sys::spawn_without_std_handle_inherit(&mut cmd);
+        let _ = crate::sys::spawn_without_std_handle_inherit(&mut cmd);
     }
 }
 
@@ -291,35 +354,69 @@ fn run(cmd: &mut Command) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-fn download(url: &str, dest: &Path) -> Result<(), String> {
+fn download(url: &str, dest: &Path, allow_file_url: bool) -> Result<(), String> {
     if let Some(p) = url.strip_prefix("file://") {
-        let p = if cfg!(windows) { p.trim_start_matches('/') } else { p };
+        ensure!(
+            allow_file_url,
+            "refusing file:// update URL without explicit ZLOG_UPDATE_BASE_URL"
+        );
+        let pb = p.as_bytes();
+        let p = if cfg!(windows)
+            && pb.first() == Some(&b'/')
+            && pb.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && pb.get(2) == Some(&b':')
+        {
+            &p[1..]
+        } else {
+            p
+        };
         return fs::copy(p, dest).map(drop).map_err(|e| format!("cannot read {p}: {e}"));
     }
     ensure!(url.starts_with("https://"), "refusing non-HTTPS update URL: {url}");
+    let mut had_https_tool = false;
+    let try_dl = |cmd: &mut Command, had_https: &mut bool| -> bool {
+        match cmd.env("LC_ALL", "C").env_remove("TAR_OPTIONS").stdin(Stdio::null()).output() {
+            Ok(o) => {
+                *had_https = true;
+                o.status.success()
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    *had_https = true;
+                }
+                false
+            }
+        }
+    };
     let curl_args = "-fsSL --proto =https --tlsv1.2 --connect-timeout 10 --max-time 180 -o";
-    if run(Command::new(curl_bin()).args(curl_args.split_ascii_whitespace()).arg(dest).arg(url))
-        .is_some()
-    {
+    if try_dl(
+        Command::new(curl_bin()).args(curl_args.split_ascii_whitespace()).arg(dest).arg(url),
+        &mut had_https_tool,
+    ) {
         return Ok(());
     }
     #[cfg(unix)]
     {
-        let wget_https = Command::new("wget").arg("--help").output().is_ok_and(|o| {
-            String::from_utf8_lossy(&o.stdout).contains("--https-only")
-                || String::from_utf8_lossy(&o.stderr).contains("--https-only")
-        });
-        let wargs = if wget_https { "-q --https-only -T 30 -O" } else { "-q -T 30 -O" };
-        let unix_tools: [(bool, &str, &str); 3] = [
-            (true, "wget", wargs),
-            (cfg!(any(target_os = "freebsd", target_os = "dragonfly")), "fetch", "-q -T 30 -o"),
-            (cfg!(target_os = "openbsd"), "ftp", "-V -o"),
+        let (has_wget, wget_https) =
+            Command::new("wget").arg("--help").output().map_or((false, false), |o| {
+                let help = |b: &Vec<u8>| String::from_utf8_lossy(b).contains("--https-only");
+                (true, help(&o.stdout) || help(&o.stderr))
+            });
+        let freebsd = cfg!(any(target_os = "freebsd", target_os = "dragonfly"));
+        let unix_tools: [(bool, &str, &[&str]); 3] = [
+            (wget_https, "wget", &["-q", "--https-only", "-T", "30", "-O"]),
+            (freebsd, "fetch", &["-q", "-T", "30", "-o"]),
+            (cfg!(any(target_os = "openbsd", target_os = "netbsd")), "ftp", &["-V", "-o"]),
         ];
-        if unix_tools.into_iter().filter(|t| t.0).any(|(_, tool, args)| {
-            run(Command::new(tool).args(args.split_ascii_whitespace()).arg(dest).arg(url)).is_some()
+        if unix_tools.into_iter().any(|(on, t, args)| {
+            on && try_dl(Command::new(t).args(args).arg(dest).arg(url), &mut had_https_tool)
         }) {
             return Ok(());
         }
+        ensure!(
+            had_https_tool || !has_wget,
+            "refusing `wget` without `--https-only` support (install `curl` or GNU `wget`)"
+        );
     }
     #[cfg(windows)]
     {
@@ -358,7 +455,7 @@ fn latest_release_tag(staging: &Path) -> Result<String, String> {
         staging.join("latest.json"),
         REPO_URL.replace("https://github.com/", "https://api.github.com/repos/"),
     );
-    download(&format!("{api}/releases/latest"), &json)?;
+    download(&format!("{api}/releases/latest"), &json, false)?;
     let body = String::from_utf8_lossy(&fs::read(&json).map_err(|e| e.to_string())?).into_owned();
     let found = body.split("\"tag_name\"").skip(1).find_map(|r| {
         let v = r.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
@@ -372,6 +469,8 @@ pub fn sweep_stale_update_dirs(root: &Path) {
     for ent in fs::read_dir(root).into_iter().flatten().flatten() {
         let p = ent.path();
         if ent.file_name().to_str().is_some_and(|n| n.starts_with("update-tmp."))
+            && fs::symlink_metadata(&p)
+                .is_ok_and(|m| m.is_dir() && !crate::sys::is_symlink_or_junction(&m))
             && modified_within(&p, STALE_AFTER) == Some(false)
         {
             let _ = fs::remove_dir_all(&p);
@@ -380,7 +479,23 @@ pub fn sweep_stale_update_dirs(root: &Path) {
 }
 
 #[cfg(not(windows))]
+fn resolve_tar_bin() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(any(target_os = "solaris", target_os = "illumos")) {
+        &["gtar", "bsdtar", "tar"]
+    } else {
+        &["tar", "gtar", "bsdtar"]
+    };
+    names.iter().find_map(|n| crate::around_diff::find_companion_bin(n)).or_else(|| {
+        ["/usr/gnu/bin/tar", "/usr/bin/gtar", "/usr/bin/bsdtar", "/usr/bin/tar", "/bin/tar"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    })
+}
+
+#[cfg(not(windows))]
 fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
+    let tar = resolve_tar_bin().ok_or("corrupt archive or `tar` missing")?;
     let safe = |p: &str| {
         !p.is_empty()
             && !p.starts_with(['/', '\\', ' '])
@@ -388,7 +503,7 @@ fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
             && !p.bytes().any(|b| b < 0x20)
             && !p.split(['/', '\\']).any(|s| s.trim() == "..")
     };
-    let list = |fl: &str| run(Command::new("tar").arg(fl).arg(archive)).filter(|s| !s.is_empty());
+    let list = |fl: &str| run(Command::new(&tar).arg(fl).arg(archive)).filter(|s| !s.is_empty());
     let (tv, tz) = (
         list("-tvzf").ok_or("corrupt archive or `tar` missing")?,
         list("-tzf").ok_or("corrupt archive")?,
@@ -401,23 +516,24 @@ fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
     let gnu = ["--no-same-owner", "--no-same-permissions", "-xzf"];
     let ok = [gnu.as_slice(), &["-o", "-xzf"]]
         .iter()
-        .any(|fl| run(Command::new("tar").args(*fl).arg(archive).arg("-C").arg(dest)).is_some());
+        .any(|fl| run(Command::new(&tar).args(*fl).arg(archive).arg("-C").arg(dest)).is_some());
     ensure!(ok, "cannot unpack release archive");
-    fn clean_tree(d: &Path) -> bool {
-        fs::read_dir(d).is_ok_and(|mut rd| {
-            rd.all(|e| {
-                e.and_then(|x| Ok((x.file_type()?, x.path())))
-                    .is_ok_and(|(t, p)| t.is_file() || (t.is_dir() && clean_tree(&p)))
+    fn clean(d: &Path) -> bool {
+        fs::read_dir(d).is_ok_and(|mut r| {
+            r.all(|e| {
+                e.is_ok_and(|x| {
+                    x.file_type().is_ok_and(|t| t.is_file() || (t.is_dir() && clean(&x.path())))
+                })
             })
         })
     }
-    ensure!(clean_tree(dest), "refusing archive: unpacked links or special files");
+    ensure!(clean(dest), "refusing archive: unpacked links or special files");
     Ok(())
 }
 
 #[cfg(windows)]
 fn unpack_archive(archive: &Path, dest: &Path) -> Result<(), String> {
-    const PS: &str = r"$ErrorActionPreference='Stop';Add-Type -AssemblyName System.IO.Compression.FileSystem;$z=[System.IO.Compression.ZipFile]::OpenRead($env:ZLOG_Z);try{foreach($e in $z.Entries){if($e.FullName -match '^[\\/ ]|:|(^|[\\/])\s*\.\.\s*([\\/]|$)'){throw 'unsafe'}}}finally{$z.Dispose()};[System.IO.Compression.ZipFile]::ExtractToDirectory($env:ZLOG_Z,$env:ZLOG_D)";
+    const PS: &str = r"$ErrorActionPreference='Stop';Add-Type -AssemblyName System.IO.Compression.FileSystem;$root=[IO.Path]::GetFullPath($env:ZLOG_D).TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar;$z=[System.IO.Compression.ZipFile]::OpenRead($env:ZLOG_Z);try{foreach($e in $z.Entries){if($e.FullName -match '^[\\/ ]|:|(^|[\\/])\s*\.\.\s*([\\/]|$)'){throw 'unsafe'};$fp=[IO.Path]::GetFullPath((Join-Path $root $e.FullName));if(-not $fp.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){throw 'zip-slip'}}}finally{$z.Dispose()};[System.IO.Compression.ZipFile]::ExtractToDirectory($env:ZLOG_Z,$env:ZLOG_D)";
     let mut ps = Command::new(powershell_bin());
     ps.args(["-NoProfile", "-NonInteractive", "-Command", PS])
         .env("ZLOG_Z", archive)
@@ -435,29 +551,167 @@ fn sweep_retired_binaries(dir: &Path) {
         let ours = n
             .to_str()
             .and_then(|s| PFX.split_ascii_whitespace().find_map(|k| s.strip_prefix(k)))
-            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+            .is_some_and(|r| {
+                !r.is_empty() && r.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
+            });
         if ours && p.is_file() && modified_within(&p, STALE_AFTER) == Some(false) {
             let _ = fs::remove_file(p);
         }
     }
 }
 
+fn record_update_error(root: &Path, err: &str) {
+    let _ = touch_named_stamp(root, BACKOFF_STAMP);
+    let clean = crate::sys::sanitize_tty_str(err, true);
+    let _ =
+        atomic_write_private(&root.join(LAST_ERROR_FILE), "err", format!("{clean}\n").as_bytes());
+}
+
 fn perform_update(check_only: bool, force: bool) -> Result<String, String> {
+    let root = cache_root_dir().ok_or("cannot resolve a private cache directory")?;
+    let _lock = acquire_update_lock(&root).ok_or("another zlog update is already in progress")?;
+    perform_update_locked(&root, check_only, force)
+        .inspect(|_| {
+            let _ = touch_named_stamp(&root, STAMP);
+            let _ = fs::remove_file(root.join(BACKOFF_STAMP));
+            let _ = fs::remove_file(root.join(LAST_ERROR_FILE));
+        })
+        .inspect_err(|err| record_update_error(&root, err))
+}
+
+#[cfg(windows)]
+fn detect_windows_native_arch() -> Option<&'static str> {
+    type IsWow64Process2Fn =
+        unsafe extern "system" fn(*mut core::ffi::c_void, *mut u16, *mut u16) -> i32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *const core::ffi::c_void;
+    }
+    const K32: [u16; 13] = [
+        b'k' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'n' as u16,
+        b'e' as u16,
+        b'l' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    unsafe {
+        let hmod = GetModuleHandleW(K32.as_ptr());
+        if !hmod.is_null() {
+            let sym = GetProcAddress(hmod, b"IsWow64Process2\0".as_ptr());
+            if !sym.is_null() {
+                let f: IsWow64Process2Fn = core::mem::transmute(sym);
+                let (mut proc_m, mut native_m) = (0u16, 0u16);
+                if f(GetCurrentProcess(), &mut proc_m, &mut native_m) != 0 {
+                    match native_m {
+                        0xAA64 => return Some("aarch64"),
+                        0x8664 => return Some("x86_64"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let wow = env::var_os("PROCESSOR_ARCHITEW6432")?;
+    if wow.eq_ignore_ascii_case("ARM64") {
+        Some("aarch64")
+    } else if wow.eq_ignore_ascii_case("AMD64") {
+        Some("x86_64")
+    } else {
+        None
+    }
+}
+
+fn resolve_release_hits() -> (String, Vec<&'static str>) {
+    let (os, mut arch) = (env::consts::OS, env::consts::ARCH);
+    let mac_rosetta_arm64 = (os, arch) == ("macos", "x86_64")
+        && run(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]))
+            .is_some_and(|o| o.trim() == "1");
+    if mac_rosetta_arm64 {
+        arch = "aarch64";
+    }
+    #[cfg(windows)]
+    let win_native_arch = detect_windows_native_arch();
+    #[cfg(not(windows))]
+    let win_native_arch: Option<&str> = if os == "windows" {
+        env::var_os("PROCESSOR_ARCHITEW6432").and_then(|v| {
+            if v.eq_ignore_ascii_case("ARM64") {
+                Some("aarch64")
+            } else if v.eq_ignore_ascii_case("AMD64") {
+                Some("x86_64")
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some(wa) = win_native_arch {
+        arch = wa;
+    }
+    let explicit_target = env::var("ZLOG_UPDATE_TARGET").ok().filter(|s| !s.trim().is_empty());
+    let native = match os {
+        "linux" => format!("{arch}-unknown-linux"),
+        "macos" => format!("{arch}-apple-darwin"),
+        "windows" => format!("{arch}-pc-windows-msvc"),
+        _ => format!("{arch}-unknown-{os}"),
+    };
+    let raw_want = explicit_target.clone().unwrap_or(native);
+    let want = raw_want.trim().trim_end_matches('-');
+    let hits: Vec<&'static str> = if explicit_target.is_none() && mac_rosetta_arm64 {
+        vec!["aarch64-apple-darwin", "x86_64-apple-darwin"]
+    } else if explicit_target.is_none() && os == "windows" && arch == "aarch64" {
+        vec!["aarch64-pc-windows-msvc", "x86_64-pc-windows-msvc"]
+    } else if explicit_target.is_none() && os == "windows" && arch == "x86_64" {
+        vec!["x86_64-pc-windows-msvc"]
+    } else if want.is_empty() {
+        Vec::new()
+    } else {
+        let allow_pfx = ["-linux", "-apple", "-pc-"].iter().any(|k| want.contains(k));
+        let pfx = format!("{want}-");
+        TARGETS
+            .split_ascii_whitespace()
+            .filter(|t| *t == want || (allow_pfx && t.starts_with(&pfx)))
+            .collect()
+    };
+    (raw_want, hits)
+}
+
+fn has_prebuilt_host_target() -> bool {
+    !resolve_release_hits().1.is_empty()
+}
+
+fn perform_update_locked(root: &Path, check_only: bool, force: bool) -> Result<String, String> {
     struct Guard(PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    let root = cache_root_dir().ok_or("cannot resolve a private cache directory")?;
-    sweep_stale_update_dirs(&root);
-    let staging = Guard(root.join(format!("update-tmp.{}", std::process::id())));
+    let (raw_want, hits) = resolve_release_hits();
+    if !check_only {
+        ensure!(!hits.is_empty(), "no prebuilt release for '{raw_want}'");
+    }
+    sweep_stale_update_dirs(root);
+    let nonce = crate::sys::proc_nonce();
+    let staging = Guard(root.join(format!("update-tmp.{}.{nonce:x}", std::process::id())));
     let _ = fs::remove_dir_all(&staging.0);
     create_private_dir_all(&staging.0)
         .map_err(|e| format!("cannot stage in {}: {e}", root.display()))?;
     let tag = latest_release_tag(&staging.0)?;
     let ver = tag.strip_prefix('v').unwrap_or(&tag);
-    let _ = touch_stamp(&root);
     if parse_semver(ver) <= parse_semver(VERSION) && (check_only || !force) {
         return Ok(format!("zlog {VERSION} is up to date (latest release: {ver})"));
     }
@@ -473,7 +727,10 @@ fn perform_update(check_only: bool, force: bool) -> Result<String, String> {
         );
         d
     } else {
-        let exe = env::current_exe().and_then(fs::canonicalize).map_err(|e| e.to_string())?;
+        let exe = env::current_exe()
+            .and_then(fs::canonicalize)
+            .map(|p| crate::sys::canonicalize_existing_prefix(&p))
+            .map_err(|e| e.to_string())?;
         ensure!(
             force || !is_package_managed_binary(&exe),
             "{} is package-managed; pass --force",
@@ -481,29 +738,14 @@ fn perform_update(check_only: bool, force: bool) -> Result<String, String> {
         );
         exe.parent().map(Path::to_path_buf).ok_or("zlog has no parent folder")?
     };
-    let (os, mut arch) = (env::consts::OS, env::consts::ARCH);
-    let sysctl = || run(Command::new("/usr/sbin/sysctl").args(["-n", "hw.optional.arm64"]));
-    if (os, arch) == ("macos", "x86_64") && sysctl().is_some_and(|o| o.trim() == "1") {
-        arch = "aarch64";
-    }
-    let native = match os {
-        "linux" => format!("{arch}-unknown-linux"),
-        "macos" => format!("{arch}-apple-darwin"),
-        _ => format!("{arch}-pc-{os}-msvc"),
-    };
-    let raw_want = env::var("ZLOG_UPDATE_TARGET").unwrap_or(native);
-    let want = raw_want.trim().trim_end_matches('-');
-    let allow_pfx = ["-linux", "-apple", "-pc-"].iter().any(|k| want.contains(k));
-    let pfx = format!("{want}-");
-    let hits: Vec<_> = TARGETS
-        .split_ascii_whitespace()
-        .filter(|t| *t == want || (allow_pfx && t.starts_with(&pfx)))
-        .collect();
-    ensure!(!hits.is_empty() && !want.is_empty(), "no prebuilt release for '{raw_want}'");
-    let base = env::var("ZLOG_UPDATE_BASE_URL")
-        .unwrap_or_else(|_| format!("{REPO_URL}/releases/download/{tag}"));
+    let explicit_base = env::var("ZLOG_UPDATE_BASE_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty());
+    let allow_file = explicit_base.is_some();
+    let base = explicit_base.unwrap_or_else(|| format!("{REPO_URL}/releases/download/{tag}"));
     let sums_file = staging.0.join("SHA256SUMS");
-    download(&format!("{base}/SHA256SUMS"), &sums_file)?;
+    download(&format!("{base}/SHA256SUMS"), &sums_file, allow_file)?;
     let sums = fs::read_to_string(&sums_file).map_err(|e| format!("bad SHA256SUMS: {e}"))?;
     let (zlog_name, mut reasons, mut chosen) = (format!("zlog{EXE}"), Vec::new(), None);
     for target in hits {
@@ -521,7 +763,7 @@ fn perform_update(check_only: bool, force: bool) -> Result<String, String> {
             continue;
         };
         let (archive, unpacked) = (staging.0.join(&name), staging.0.join(target));
-        download(&format!("{base}/{name}"), &archive)?;
+        download(&format!("{base}/{name}"), &archive, allow_file)?;
         let got = sha256_hex_bytes(
             &File::open(&archive).and_then(sha256_reader).map_err(|e| e.to_string())?,
         );
@@ -539,8 +781,11 @@ fn perform_update(check_only: bool, force: bool) -> Result<String, String> {
     let (new_bin, dir_s) = (chosen.ok_or_else(|| reasons.join("; "))?, dir.display());
     fs::create_dir_all(&dir).map_err(|e| format!("cannot access {dir_s}: {e}"))?;
     sweep_retired_binaries(&dir);
-    let (dst, tmp) =
-        (dir.join(&zlog_name), dir.join(format!(".{zlog_name}.new.{}", std::process::id())));
+    let tmp_nonce = crate::sys::proc_nonce();
+    let (dst, tmp) = (
+        dir.join(&zlog_name),
+        dir.join(format!(".{zlog_name}.new.{}.{tmp_nonce:x}", std::process::id())),
+    );
     let _ = fs::remove_file(&tmp);
     (|| -> io::Result<()> {
         fs::copy(&new_bin, &tmp)?;

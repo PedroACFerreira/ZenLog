@@ -16,15 +16,17 @@ cargo run --release -- path/to/service.log
 ## Before opening a pull request
 
 ```bash
+./scripts/set-repo-url.sh --check
+cmp skills/zenlog/SKILL.md .agents/skills/zenlog/SKILL.md
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --release
 ```
 
-- Add a test that fails without your change. Regressions go in `tests/audit_regressions.rs`.
+- Add a test that fails without your change. Regressions go in `tests/audit_regressions.rs` (using `TestScratchDir`, never `/tmp`).
 - For a speed change, include before and after numbers from `hyperfine`, using the method in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - For a ranking change, show the digest before and after on a realistic log.
-- New dependencies need a strong reason. There are three today, plus `libc`.
+- New dependencies need a strong reason. There are three crate dependencies today (`flate2` with `zlib-rs`, `memchr`, and `ruzstd`), plus `libc` on Unix.
 
 [AGENTS.md](AGENTS.md) maps the source and lists the rules every change must keep. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the design.
 

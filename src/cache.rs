@@ -9,18 +9,18 @@ use std::{
 };
 
 use crate::{
-    auth::{cache_secret_for_dir, fast_hash64, keyed_fast_hash64, siphash24_keyed},
+    auth::{cache_secret_for_dir, keyed_fast_hash64, rapid_hash64},
     drain::{DrainState, FirstFailureRecord, TemplateCluster},
     simd::{ChunkHazards, Severity},
     sketch::{Hll10, TimeHistogram},
     sys::{
         FileStamp, atomic_write_private, cache_root_dir, create_private_dir_all, le_u32, le_u64,
-        open_private_ro, pread_full,
+        modified_within, open_private_ro, pread_full,
     },
 };
 
 const MAGIC: &[u8; 8] = b"ZLOGIDX1";
-const FORMAT_VERSION: u32 = 5;
+const FORMAT_VERSION: u32 = 8;
 const HEAD_PROBE_CAP: usize = 64 * 1024;
 const ANCHOR_PROBE_CAP: usize = 4 * 1024;
 const DEFAULT_MAX_CACHE_MB: u64 = 512;
@@ -32,11 +32,14 @@ pub struct CheckpointHit {
     pub byte_offset: u64,
     pub line_offset: u64,
     pub head_hash: u64,
+    pub append_safe: bool,
+    pub delim: u8,
 }
 
 pub fn cache_file_for_log(canon_path: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = cache_root_dir()?;
-    let path_h = fast_hash64(canon_path.as_os_str().as_encoded_bytes());
+    let ver_h = rapid_hash64(env!("CARGO_PKG_VERSION").as_bytes());
+    let path_h = crate::auth::rapid_hash64_seed(canon_path.as_os_str().as_encoded_bytes(), ver_h);
     Some((root.clone(), root.join(format!("ckpt-{path_h:016x}.zlidx"))))
 }
 
@@ -49,18 +52,18 @@ fn compute_head_and_anchor_hashes(
     if let Some(head_hash) = known_head_hash {
         let mut abuf = [0u8; ANCHOR_PROBE_CAP];
         let got_a = pread_full(file, &mut abuf[..anchor_len], offset - anchor_len as u64)?;
-        return Ok((head_hash, fast_hash64(&abuf[..got_a])));
+        return Ok((head_hash, rapid_hash64(&abuf[..got_a])));
     }
     let head_len = (offset.min(HEAD_PROBE_CAP as u64)) as usize;
     let mut head_buf = vec![0u8; head_len];
     let got_h = pread_full(file, &mut head_buf, 0)?;
-    let head_hash = fast_hash64(&head_buf[..got_h]);
+    let head_hash = rapid_hash64(&head_buf[..got_h]);
     let anchor_hash = if offset <= HEAD_PROBE_CAP as u64 && got_h >= anchor_len {
-        fast_hash64(&head_buf[got_h - anchor_len..got_h])
+        rapid_hash64(&head_buf[got_h - anchor_len..got_h])
     } else {
         let mut abuf = [0u8; ANCHOR_PROBE_CAP];
         let got_a = pread_full(file, &mut abuf[..anchor_len], offset - anchor_len as u64)?;
-        fast_hash64(&abuf[..got_a])
+        rapid_hash64(&abuf[..got_a])
     };
     Ok((head_hash, anchor_hash))
 }
@@ -71,7 +74,7 @@ pub fn load_append_checkpoint(
     file: &fs::File,
     stamp: &FileStamp,
 ) -> Option<CheckpointHit> {
-    if stamp.size < 64 * 1024 {
+    if stamp.size == 0 {
         return None;
     }
     let (root, ckpt_path) = cache_file_for_log(canon_path)?;
@@ -90,43 +93,44 @@ pub fn load_append_checkpoint(
     }
 
     let (body, mac_bytes) = raw.split_at(raw.len() - 8);
-    if le_u64(mac_bytes, 0)
-        != siphash24_keyed(&secret, &keyed_fast_hash64(&secret, body).to_le_bytes())
+    if le_u64(mac_bytes, 0) != keyed_fast_hash64(&secret, body) {
+        return None;
+    }
+
+    let flags = le_u32(body, 12);
+    let append_safe = (flags & 1) != 0;
+    let delim = if (flags & 2) != 0 { b'\r' } else { b'\n' };
+    let [sd, si, so, sl, sh, sa, sm, sc] =
+        [16, 24, 32, 40, 48, 56, 64, 72].map(|o| le_u64(body, o));
+    let valid_ino = |i: u64| i != 0 && i != u64::MAX;
+    let ino_bad = valid_ino(stamp.ino) && valid_ino(si) && (stamp.ino != si || stamp.dev != sd);
+    let win_ct_bad = cfg!(windows) && stamp.ctime_ns != 0 && sc != 0 && stamp.ctime_ns != sc;
+    if so == 0
+        || stamp.size < so
+        || (stamp.size > so && !append_safe)
+        || ino_bad
+        || win_ct_bad
+        || (stamp.size == so && (stamp.mtime_ns != sm || stamp.ctime_ns != sc))
     {
         return None;
     }
 
-    let [
-        saved_dev,
-        saved_ino,
-        saved_off,
-        saved_lines,
-        saved_head_h,
-        saved_anchor_h,
-        saved_mt,
-        saved_ct,
-    ] = [16, 24, 32, 40, 48, 56, 64, 72].map(|off| le_u64(body, off));
-    if saved_off == 0
-        || stamp.size < saved_off
-        || (stamp.ino != 0 && saved_ino != 0 && (stamp.ino != saved_ino || stamp.dev != saved_dev))
-        || (stamp.size == saved_off && (stamp.mtime_ns != saved_mt || stamp.ctime_ns != saved_ct))
-    {
-        return None;
-    }
-
-    let (cur_head_h, cur_anchor_h) = compute_head_and_anchor_hashes(file, saved_off, None).ok()?;
-    if cur_head_h != saved_head_h || cur_anchor_h != saved_anchor_h {
+    let (cur_head_h, cur_anchor_h) = compute_head_and_anchor_hashes(file, so, None).ok()?;
+    if cur_head_h != sh || cur_anchor_h != sa {
         return None;
     }
 
     Some(CheckpointHit {
         state: deserialize_drain_state(&body[HEADER_LEN..])?,
-        byte_offset: saved_off,
-        line_offset: saved_lines,
+        byte_offset: so,
+        line_offset: sl,
         head_hash: cur_head_h,
+        append_safe,
+        delim,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn save_append_checkpoint(
     canon_path: &Path,
     file: &fs::File,
@@ -135,8 +139,10 @@ pub fn save_append_checkpoint(
     line_offset: u64,
     state: &DrainState,
     known_head_hash: Option<u64>,
+    append_safe: bool,
+    delim: u8,
 ) -> Option<()> {
-    if byte_offset < 64 * 1024 || state.clusters.len() > 16_384 {
+    if byte_offset == 0 || state.clusters.len() > 16_384 {
         return None;
     }
     let (root, ckpt_path) = cache_file_for_log(canon_path)?;
@@ -148,26 +154,16 @@ pub fn save_append_checkpoint(
     let mut w = ByteWriter(Vec::with_capacity(8192));
     w.bytes(MAGIC);
     w.u32(FORMAT_VERSION);
-    w.u32(0);
-    w.u64s(&[
-        stamp.dev,
-        stamp.ino,
-        byte_offset,
-        line_offset,
-        head_h,
-        anchor_h,
-        stamp.mtime_ns,
-        stamp.ctime_ns,
-    ]);
+    w.u32(u32::from(append_safe) | (u32::from(delim == b'\r') << 1));
+    let (mt, ct) = (stamp.mtime_ns, stamp.ctime_ns);
+    w.u64s(&[stamp.dev, stamp.ino, byte_offset, line_offset, head_h, anchor_h, mt, ct]);
     debug_assert_eq!(w.0.len(), HEADER_LEN);
-
     serialize_drain_state(state, &mut w);
     if (w.0.len() + 8) as u64 > MAX_CACHE_FILE_BYTES {
         return None;
     }
-    let mac = siphash24_keyed(&secret, &keyed_fast_hash64(&secret, &w.0).to_le_bytes());
+    let mac = keyed_fast_hash64(&secret, &w.0);
     w.u64(mac);
-
     atomic_write_private(&ckpt_path, "zlidx", &w.0).ok()?;
     if crate::sys::should_sweep_cache("ZLOG_CACHE_MAX_MB") {
         enforce_cache_budget(&root);
@@ -183,17 +179,27 @@ pub fn enforce_cache_budget(root: &Path) {
     let Ok(rd) = fs::read_dir(root) else { return };
     let (mut entries, mut total) = (Vec::new(), 0u64);
     for ent in rd.flatten() {
-        let p = ent.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("zlidx")
+        let (p, fname) = (ent.path(), ent.file_name());
+        let is_retire = fname.to_str().is_some_and(|s| s.contains(".retire."));
+        if is_retire
+            && modified_within(&p, std::time::Duration::from_secs(600)) == Some(false)
+            && fs::remove_file(&p).is_ok()
+        {
+            continue;
+        }
+        if (is_retire || p.extension().and_then(|e| e.to_str()) == Some("zlidx"))
             && let Ok(m) = ent.metadata()
             && m.is_file()
         {
             total += m.len();
-            let mt = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
+            let mt = if is_retire {
+                0
+            } else {
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs())
+            };
             entries.push((mt, m.len(), p));
         }
     }
@@ -239,16 +245,10 @@ impl ByteWriter {
         self.u32(s.len() as u32);
         self.bytes(s.as_bytes());
     }
-    fn opt_i64(&mut self, v: Option<i64>) {
+    fn opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) {
         self.bool(v.is_some());
         if let Some(x) = v {
-            self.i64(x);
-        }
-    }
-    fn opt_str(&mut self, v: Option<&str>) {
-        self.bool(v.is_some());
-        if let Some(s) = v {
-            self.str(s);
+            f(self, x);
         }
     }
 }
@@ -281,15 +281,15 @@ impl<'a> ByteReader<'a> {
         }
     }
     fn sev(&mut self) -> Option<Severity> {
-        match self.u8()? {
-            0 => Some(Severity::Unknown),
-            1 => Some(Severity::Debug),
-            2 => Some(Severity::Info),
-            3 => Some(Severity::Warn),
-            4 => Some(Severity::Error),
-            5 => Some(Severity::Fatal),
-            _ => None,
-        }
+        const SEVS: [Severity; 6] = [
+            Severity::Unknown,
+            Severity::Debug,
+            Severity::Info,
+            Severity::Warn,
+            Severity::Error,
+            Severity::Fatal,
+        ];
+        SEVS.get(self.u8()? as usize).copied()
     }
 }
 
@@ -302,11 +302,12 @@ fn serialize_drain_state(st: &DrainState, w: &mut ByteWriter) {
         st.overflow_events,
     ]);
     w.bool(st.truncated_stream);
+    w.bool(st.has_unterminated_tail);
     w.u64s(&st.level_counts);
     w.u64s(&[st.hazards.lf_count, st.hazards.crlf_count, st.hazards.nul_count]);
-    w.opt_i64(st.hazards.first_nul_off.map(|x| x as i64));
+    w.opt(st.hazards.first_nul_off.map(|x| x as i64), ByteWriter::i64);
     w.u64(st.hazards.invalid_utf8_count);
-    w.opt_i64(st.hazards.first_invalid_utf8_off.map(|x| x as i64));
+    w.opt(st.hazards.first_invalid_utf8_off.map(|x| x as i64), ByteWriter::i64);
     w.bytes(&st.unique_raw_hll.regs);
     w.bool(st.timeline.seeded);
     for v in [st.timeline.min_ts_ms, st.timeline.max_ts_ms, st.timeline.bucket_ms] {
@@ -315,15 +316,15 @@ fn serialize_drain_state(st: &DrainState, w: &mut ByteWriter) {
     for i in 0..64 {
         w.u64s(&[st.timeline.events[i], st.timeline.errors[i]]);
     }
-    w.bool(st.first_failure.is_some());
-    if let Some(ff) = &st.first_failure {
+    w.opt(st.first_failure.as_ref(), |w, ff| {
         w.u64(ff.line_no);
-        w.opt_i64(ff.ts_ms);
+        w.opt(ff.ts_ms, ByteWriter::i64);
         w.u8(ff.severity as u8);
         w.u64(ff.preceding_healthy_events);
         w.str(&ff.summary);
-        w.opt_str(ff.full_text.as_deref());
-    }
+        w.opt(ff.full_text.as_deref(), ByteWriter::str);
+        w.opt(ff.source_file.as_deref(), ByteWriter::str);
+    });
     w.u32(st.clusters.len() as u32);
     for cl in &st.clusters {
         w.u64(cl.sig_hash);
@@ -335,10 +336,10 @@ fn serialize_drain_state(st: &DrainState, w: &mut ByteWriter) {
             w.str(tok);
         }
         w.u64s(&[cl.count, cl.first_line, cl.last_line]);
-        w.opt_i64(cl.first_ts_ms);
-        w.opt_i64(cl.last_ts_ms);
+        w.opt(cl.first_ts_ms, ByteWriter::i64);
+        w.opt(cl.last_ts_ms, ByteWriter::i64);
         w.str(&cl.sample_body);
-        w.opt_str(cl.sample_multiline.as_deref());
+        w.opt(cl.sample_multiline.as_deref(), ByteWriter::str);
         w.i64(cl.slot_min_ms);
         w.i64(cl.slot_span_ms);
         w.u64s(&cl.time_slots);
@@ -354,8 +355,8 @@ fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
         healthy_before_failure,
         overflow_events,
     ] = r.u64s()?;
-    let (truncated_stream, level_counts) = (r.bool()?, r.u64s::<6>()?);
-    let [lf_count, crlf_count, nul_count] = r.u64s()?;
+    let (truncated_stream, has_unterminated_tail, level_counts, [lf_count, crlf_count, nul_count]) =
+        (r.bool()?, r.bool()?, r.u64s::<6>()?, r.u64s()?);
     let hazards = ChunkHazards {
         lf_count,
         crlf_count,
@@ -380,26 +381,21 @@ fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
             preceding_healthy_events: r.u64()?,
             summary: r.str()?,
             full_text: r.opt(ByteReader::str)?,
+            source_file: r.opt(ByteReader::str)?,
         })
     })?;
-    let n_clusters = r.u32()? as usize;
-    if n_clusters > 16_384 {
-        return None;
-    }
+    let n_clusters = Some(r.u32()? as usize).filter(|&n| n <= 16_384)?;
     let mut clusters = Vec::with_capacity(n_clusters);
     for _ in 0..n_clusters {
         let (sig_hash, severity, is_multiline, n_toks) =
-            (r.u64()?, r.sev()?, r.bool()?, r.u16()? as usize);
-        if n_toks > 256 {
-            return None;
-        }
+            (r.u64()?, r.sev()?, r.bool()?, Some(r.u16()? as usize).filter(|&n| n <= 256)?);
         let (mut tokens, mut is_var) = (Vec::with_capacity(n_toks), Vec::with_capacity(n_toks));
         for _ in 0..n_toks {
             is_var.push(r.bool()?);
             tokens.push(r.str()?);
         }
-        let [count, first_line, last_line] = r.u64s()?;
-        let (first_ts_ms, last_ts_ms) = (r.opt(ByteReader::i64)?, r.opt(ByteReader::i64)?);
+        let ([count, first_line, last_line], first_ts_ms, last_ts_ms) =
+            (r.u64s()?, r.opt(ByteReader::i64)?, r.opt(ByteReader::i64)?);
         let (sample_body, sample_multiline) = (r.str()?, r.opt(ByteReader::str)?);
         let (slot_min_ms, slot_span_ms, time_slots) = (r.i64()?, r.i64()?, r.u64s::<16>()?);
         clusters.push(TemplateCluster {
@@ -426,6 +422,7 @@ fn deserialize_drain_state(b: &[u8]) -> Option<DrainState> {
         unique_raw_hll,
         hazards,
         raw_lf_count,
+        has_unterminated_tail,
         total_events,
         total_lines_in_events,
         level_counts,

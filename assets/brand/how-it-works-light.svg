@@ -76,5 +76,5 @@
   <rect x="618" y="71" width="86" height="5" rx="1.5" fill="#C9C5B8"/>
   <path d="M677 174V200Q677 208 669 208H91Q83 208 83 200V182M77 188L83 181L89 188" fill="none" stroke="#1E6B24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="380" y="232" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="13" font-weight="600" fill="#141615" text-anchor="middle">Next run on the same log: verify the checkpoint, then read only the appended bytes</text>
-  <text x="380" y="251" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="middle">1 GiB re-read in 0.39 ms, down from 831.4 ms</text>
+  <text x="380" y="251" font-family="Inter, Adwaita Sans, system-ui, sans-serif" font-size="12" font-weight="400" fill="#565E66" text-anchor="middle">1 GiB re-read in 0.39 ms, down from 357.5 ms</text>
 </svg>

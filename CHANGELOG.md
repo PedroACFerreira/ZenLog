@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.1 (2026-12-31)
+
+Performance, cross-platform, and edge-case hardening release.
+
+- **SIMD & throughput overhaul.** AVX-512BW, AVX2, and NEON line/hazard scanners with zero-copy parallel `pread` striping (`1.00x` read amplification), load-aware and cgroup-aware worker scaling (`1..=4` auto workers), and `zrg`-accelerated `zlog raw` template extraction.
+- **Compressed & streaming inputs.** Multi-frame Zstandard (`<= 64 MiB` window cap, `O(1)` skippable-frame seeking) and multi-member gzip support across files and `stdin` (`-`), plus consistent exit code `3` dataset/binary/archive handoff across `digest`, `around`, `diff`, `raw`, `--bench`, and `--verify`.
+- **Multiline & structured logs.** ANSI and JSON-escaped `\u001b` stripping, seamless Python/Rust/Go/Java/Node traceback stitching across parallel chunk boundaries, and full body preservation on `> 4 KiB` `--grep` matches.
+- **Cross-OS & dotfile safety.** Static Windows MSVC CRT (`+crt-static`), WOW64 native ARM64/x64 detection, locked `.exe` atomic swap, `\\?\` verbatim path handling, BSD/Illumos/Android/WASI compatibility, Nix `/nix/store` and GNU Stow symlink preservation across `~/.config/zlog` and 9 agent skill directories (including `~/.agents`), and bounded `250 ms` opt-in local telemetry locking.
+
 ## v0.1.0 (2026-12-30)
 
 First release.

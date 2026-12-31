@@ -88,9 +88,9 @@ zlog app.log.gz                     # gzip and zstd work directly
 kubectl logs my-pod | zlog -        # or read from a pipe
 
 # Look closer
-zlog around L14205 service.log      # the lines near line 14205
-zlog around 03:17:06 service.log    # or near a time
-zlog raw T1 service.log             # the original lines behind template T1
+zlog around L14205 service.log      # the lines near line 14205 (file or folder)
+zlog around 03:17:06 service.log    # or near a time or template T1
+zlog raw T1 service.log             # original lines behind T1 (file, folder, or -)
 zlog diff good.log bad.log          # what is new or missing since the good run
 
 # Narrow it down
@@ -110,7 +110,7 @@ zlog --bench service.log
 zlog --update                       # or zlog --auto-update [on|off|status]
 ```
 
-`--audit-agents --fix` adds one skill file for each coding agent it finds: Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor. It does not edit your existing settings, and `--unwire-agents` removes the files again.
+`--audit-agents --fix` adds one skill file for each coding agent it finds: Claude Code, Codex, Cursor, Grok Build, Shared Agents (`~/.agents`), Antigravity, OpenCode, Aider, and Raptor. It does not edit your existing settings, and `--unwire-agents` removes the files again.
 
 ## Benchmarks
 
@@ -120,8 +120,8 @@ zlog --update                       # or zlog --auto-update [on|off|status]
 | 256 MiB log + stack traces (cold) | **374.0 ms** | `gawk` 618.4 ms (counts only) | **1.65x** | **3.27 MiB** | 4.86 MiB |
 | 128 MiB structured JSONL (cold) | **154.7 ms** (37.2 ms idle) | `jq` 1,031.8 ms / `jaq` 1,509.7 ms | **6.7x / 9.8x** | **3.18 MiB** | 3.98 / 135.8 MiB |
 | 64 MiB `.log.gz` (`7.4 MiB`) | **285.5 ms** | `lnav -n -q` 333.9 ms | **1.17x** | **3.13 MiB** | 63.46 MiB |
-| 1 GiB production log (cold, idle) | **357.5 ms** (`2.8 GiB/s`) | — | — | **3.13–5.07 MiB** | — |
-| 1 GiB production log (repeat) | **0.39–0.48 ms** | `lnav -n -q` > 1,200 ms | **up to 3,000x** | **3.18 MiB** | > 130 MiB |
+| 1 GiB production log (cold, idle) | **357.5 ms** (`2.8 GiB/s`) | n/a | n/a | **3.13 to 5.07 MiB** | n/a |
+| 1 GiB production log (repeat) | **0.39 to 0.48 ms** | `lnav -n -q` > 1,200 ms | **up to 3,000x** | **3.18 MiB** | > 130 MiB |
 
 `hyperfine 2.0` medians on an AMD Ryzen 9 9950X3D running Fedora Linux. `lnav` is a full interactive log viewer, `jq`/`jaq` are general JSON processors, and `DuckDB` (`111.0 ms` in `207.7 MiB` RAM across 32 threads for a simple `GROUP BY level`) is a SQL engine: treat this as the time and memory to get a root-cause digest from a file. Full CPU, instruction, and competitor tables are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -134,10 +134,10 @@ zlog --update                       # or zlog --auto-update [on|off|status]
   </picture>
 </p>
 
-1. **Read.** Workers read the file in small pieces, so memory stays flat however large the log is.
+1. **Read.** Load-aware workers (up to 4 by default across Linux, macOS, BSD, and illumos) read the file in small pieces, so memory stays flat however large the log is. Plain text, JSONL/NDJSON (OpenTelemetry, Serilog, Pino/Bunyan, Docker JSON, Mongo `$date`), Kubernetes CRI, RFC 3164 and RFC 5424 syslog, glog, logfmt, CLF, PostgreSQL logs, UTF-8 BOM, UTF-16LE/BE, CRLF and CR-only (`\r`) logs, and multi-member `.gz` or multi-frame `.zst` archives all work directly.
 2. **Stitch.** Python tracebacks, Rust panics, Go goroutine dumps, Java and Node stacks, and stacks inside JSON fields each become one event.
 3. **Rank.** Lines that differ only in values such as IDs, addresses, and durations become one template with a count. Failures and one-off events rank above retries and heartbeats.
-4. **Remember.** A small checkpoint in `~/.cache/zlog` records the result. If the log has only grown, the next run reads just the new part. If it was changed or rotated, `zlog` reads it all again.
+4. **Remember.** An authenticated `ZLOGIDX1` checkpoint in `~/.cache/zlog` records the result. Unchanged logs hit the cache immediately even when they end on a failure; when new lines are appended after a clean tail, the next run reads just the added part. If the file was rewritten or rotated, `zlog` reads it all again.
 
 `zlog` never changes your logs. Direct standalone installs check GitHub Releases for a newer SHA-256-verified release at most once every 24 hours in the background (and when you run `zlog --update`); package-manager installs and local builds never auto-update. Run `zlog --auto-update off` or set `ZLOG_NO_AUTO_UPDATE=1` or `ZLOG_OFFLINE=1` to keep it completely offline. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the details.
 

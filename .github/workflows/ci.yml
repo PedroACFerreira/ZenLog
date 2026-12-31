@@ -6,7 +6,12 @@ on:
   workflow_dispatch:
   pull_request:
     paths-ignore:
-      - "*.md"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "AGENTS.md"
+      - "AI_POLICY.md"
       - "docs/**"
       - "site/**"
       - "assets/**"
@@ -21,7 +26,12 @@ on:
     branches:
       - main
     paths-ignore:
-      - "*.md"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
+      - "SECURITY.md"
+      - "AGENTS.md"
+      - "AI_POLICY.md"
       - "docs/**"
       - "site/**"
       - "assets/**"

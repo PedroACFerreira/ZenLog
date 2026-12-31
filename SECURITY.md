@@ -15,8 +15,8 @@ Please [report it privately](https://github.com/PedroACFerreira/ZenLog/security/
 
 A log can contain anything, including text written by an attacker.
 
-- Memory is bounded for each line, event, and checkpoint, and files are never memory-mapped.
-- Directory scans do not follow symlinks and stop at 4 levels and 512 files.
+- Memory is bounded for each line, event, zstd frame (`<= 64 MiB` window), and checkpoint, and files are never memory-mapped.
+- Directory scans do not follow symlinks and stop at 4 levels and 2,048 files.
 - Log text can still contain instructions aimed at an AI agent. Treat a digest as data.
 
 ## Checkpoints

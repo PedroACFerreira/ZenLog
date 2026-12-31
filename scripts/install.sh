@@ -49,12 +49,28 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
+case "$HOST_OS" in
+  MINGW*|MSYS*|CYGWIN*)
+    die2 "Windows shell detected ($HOST_OS); run scripts/install.ps1 in PowerShell instead: powershell -ExecutionPolicy Bypass -File scripts/install.ps1"
+    ;;
+esac
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+
+AWK="awk"
+if [[ -x /usr/xpg4/bin/awk ]]; then AWK="/usr/xpg4/bin/awk"
+elif command -v nawk >/dev/null 2>&1; then AWK="nawk"
+elif command -v gawk >/dev/null 2>&1; then AWK="gawk"
+fi
+TR="tr"
+[[ -x /usr/xpg4/bin/tr ]] && TR="/usr/xpg4/bin/tr"
+TAR_BIN="tar"
+if command -v gtar >/dev/null 2>&1; then TAR_BIN="gtar"
+elif command -v bsdtar >/dev/null 2>&1; then TAR_BIN="bsdtar"
+fi
+
 [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != "/" && "$HOME" != *$'\n'* ]] || die2 "HOME must be set to an absolute user directory"
 [[ -n "$PREFIX" ]] || PREFIX="$HOME/.local/bin"
-
-HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
-HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
-case "$HOST_OS" in MINGW*|MSYS*|CYGWIN*) die2 "use scripts/install.ps1 from PowerShell on Windows" ;; esac
 
 # Collapses '.', '..', and repeated slashes without touching the filesystem or /tmp.
 normalize_abs_path() {
@@ -110,7 +126,7 @@ DEST="$PREFIX/zlog"
 
 # True only for a real zlog build, using portable tr+awk (pipefail-safe, no GNU grep -a required).
 is_zlog_binary() {
-  [[ -f "$1" ]] && (LC_ALL=C tr '\000' '\n' < "$1" 2>/dev/null || true) | LC_ALL=C awk 'index($0,"cache/zlog/v1 append checkpoints"){ok=1;exit} END{exit !ok}'
+  [[ -f "$1" ]] && (LC_ALL=C "$TR" -c '\040-\176' '\n' < "$1" 2>/dev/null || true) | LC_ALL=C "$AWK" 'index($0,"cache/zlog/v1 append checkpoints"){ok=1;exit} END{if(ok)exit 0;exit 1}'
 }
 
 if [[ "$DO_UNINSTALL" -eq 1 ]]; then
@@ -168,26 +184,28 @@ make_work_dir() {
 download() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto =https --tlsv1.2 --connect-timeout 15 --max-time 180 "$1" -o "$2" 2>/dev/null
-  elif command -v wget >/dev/null 2>&1; then
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
     if (wget --help 2>&1 || true) | grep -q -- '--https-only'; then
       wget -q --https-only -T 30 -O "$2" "$1" 2>/dev/null
-    else
-      wget -q -T 30 -O "$2" "$1" 2>/dev/null
+      return $?
     fi
-  else
-    return 1
+    command -v cargo >/dev/null 2>&1 && return 1
+    die1 "refusing wget without --https-only support (install curl or GNU wget)"
   fi
+  return 1
 }
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{ print tolower($1); exit }'
+    sha256sum "$1" | "$AWK" '{ print tolower($1); exit }'
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{ print tolower($1); exit }'
+    shasum -a 256 "$1" | "$AWK" '{ print tolower($1); exit }'
   elif command -v sha256 >/dev/null 2>&1; then
-    sha256 -q "$1" | awk '{ print tolower($1); exit }'
+    sha256 -q "$1" | "$AWK" '{ print tolower($1); exit }'
   elif command -v openssl >/dev/null 2>&1; then
-    openssl dgst -sha256 "$1" | awk '{ print tolower($NF); exit }'
+    openssl dgst -sha256 "$1" | "$AWK" '{ print tolower($NF); exit }'
   else
     die1 "a SHA-256 tool is required (sha256sum, shasum, sha256, or openssl)"
   fi
@@ -202,7 +220,7 @@ fetch_release_any() {
   make_work_dir
   download "$base/SHA256SUMS" "$WORK_DIR/SHA256SUMS" || return 1
   for target in $targets; do
-    line="$(LC_ALL=C awk -v t="$target" '{ sub(/\r$/, ""); n = $2; sub(/^\*/, "", n)
+    line="$(LC_ALL=C "$AWK" -v t="$target" '{ sub(/\r$/, ""); n = $2; sub(/^\*/, "", n)
       if (n ~ ("^zenlog-[0-9A-Za-z.+-]+-" t "\\.tar\\.gz$")) { print tolower($1), n; exit } }' "$WORK_DIR/SHA256SUMS")"
     [[ -n "$line" ]] || continue
     want="${line%% *}"; name="${line#* }"
@@ -211,15 +229,15 @@ fetch_release_any() {
     got="$(sha256_of "$WORK_DIR/$name")"
     [[ "$got" == "$want" ]] || die1 "SHA-256 mismatch for $name (expected $want, got $got)"
     echo "      SHA-256 verified"
-    LC_ALL=C TAR_OPTIONS= tar -tvzf "$WORK_DIR/$name" | LC_ALL=C awk '!/^[-d]/ { bad = 1; exit } END { exit bad }' \
+    LC_ALL=C TAR_OPTIONS= "$TAR_BIN" -tvzf "$WORK_DIR/$name" | LC_ALL=C "$AWK" '!/^[-d]/ { bad = 1; exit } END { exit (bad ? 1 : 0) }' \
       || die1 "refusing archive $name: contains links or special files"
-    LC_ALL=C TAR_OPTIONS= tar -tzf "$WORK_DIR/$name" | LC_ALL=C awk '
+    LC_ALL=C TAR_OPTIONS= "$TAR_BIN" -tzf "$WORK_DIR/$name" | LC_ALL=C "$AWK" '
       length($0) == 0 || /^[\/\\ ]/ || /:/ || /(^|[\/\\])[ \t]*\.\.[ \t]*([\/\\]|$)/ { bad = 1; exit }
-      END { exit bad }' || die1 "unsafe path in $name"
+      END { exit (bad ? 1 : 0) }' || die1 "unsafe path in $name"
     rel_dir="$WORK_DIR/release-$target"
     rm -rf "$rel_dir" && mkdir -p "$rel_dir"
-    LC_ALL=C TAR_OPTIONS= tar --no-same-owner --no-same-permissions -xzf "$WORK_DIR/$name" -C "$rel_dir" 2>/dev/null \
-      || LC_ALL=C TAR_OPTIONS= tar -o -xzf "$WORK_DIR/$name" -C "$rel_dir" \
+    LC_ALL=C TAR_OPTIONS= "$TAR_BIN" --no-same-owner --no-same-permissions -xzf "$WORK_DIR/$name" -C "$rel_dir" 2>/dev/null \
+      || LC_ALL=C TAR_OPTIONS= "$TAR_BIN" -o -xzf "$WORK_DIR/$name" -C "$rel_dir" \
       || die1 "cannot unpack $name"
     SRC_BIN="$rel_dir/${name%.tar.gz}/zlog"
     [[ -f "$SRC_BIN" && ! -L "$SRC_BIN" ]] || die1 "$name does not contain zlog"
@@ -238,7 +256,7 @@ SCRIPT_DIR=""
 CHECKOUT=""
 if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd -P)"
-  if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && LC_ALL=C awk '/^name = "zenlog"$/ { ok = 1; exit } END { exit !ok }' "$SCRIPT_DIR/../Cargo.toml"; then
+  if [[ -f "$SCRIPT_DIR/../Cargo.toml" ]] && LC_ALL=C "$AWK" '/^name = "zenlog"$/ { ok = 1; exit } END { if (ok) exit 0; exit 1 }' "$SCRIPT_DIR/../Cargo.toml"; then
     CHECKOUT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
   fi
 fi
@@ -253,8 +271,8 @@ build_from_source() {
     git clone --quiet --depth 1 "https://github.com/${REPO_SLUG}.git" "$root"
   fi
   (cd "$root" && TMPDIR="$WORK_DIR" CARGO_TARGET_DIR="$WORK_DIR/target" cargo build --locked --release)
-  SRC_BIN="$(find "$WORK_DIR/target" -type f -path '*/release/zlog' | head -n 1)"
-  [[ -n "$SRC_BIN" ]] || die1 "the build finished without producing zlog"
+  SRC_BIN="$WORK_DIR/target/release/zlog"
+  [[ -f "$SRC_BIN" ]] || die1 "the build finished without producing zlog"
 }
 
 TARGETS="$(release_targets)"

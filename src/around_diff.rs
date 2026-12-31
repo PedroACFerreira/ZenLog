@@ -1,5 +1,6 @@
 //! Causal flight-recorder commands: `zlog around`, `zlog diff`, and `zlog raw`.
 
+use core::fmt::Write as _;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -9,14 +10,20 @@ use std::{
 };
 
 use crate::{
-    drain::{DrainState, TemplateCluster},
-    multiline::{EventStitcher, LogicalEvent, utf8_floor_boundary},
-    rank::FlightDigest,
-    simd::{Severity, format_ts_ms_utc, parse_time_spec_ms},
-    stream::{
-        CompressionKind, ScanFilter, detect_compression, open_decoded_reader, scan_target_path,
+    drain::{DrainState, TemplateCluster, event_passes_filter},
+    multiline::{
+        EventStitcher, LogicalEvent, clamp_utf8, is_continuation_raw_line, utf8_floor_boundary,
     },
-    sys::sanitize_tty_str,
+    rank::{FlightDigest, RankedTemplate, build_flight_digest},
+    simd::{
+        Severity, format_ts_ms_utc, parse_hms_tod_ms, parse_leading_timestamp, parse_line,
+        parse_time_spec_ms,
+    },
+    stream::{
+        CompressionKind, ScanFilter, collect_log_files_list, detect_compression, detect_line_delim,
+        open_decoded_reader, probe_path_handoff, rel_file_label, scan_target_path,
+    },
+    sys::{open_regular_ro, pread_full, sanitize_tty_str},
 };
 
 #[derive(Clone, Debug)]
@@ -29,27 +36,32 @@ pub enum AroundAnchor {
 
 pub fn parse_around_anchor(spec: &str) -> AroundAnchor {
     let s = spec.trim();
-    if let Some(num) = s.strip_prefix('L').or_else(|| s.strip_prefix("line:"))
-        && let Ok(n) = num.parse::<u64>()
+    if let Some(num) = s.strip_prefix('L').or_else(|| s.strip_prefix("line:")).or_else(|| {
+        (!s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+    }) && let Ok(n) = num.parse::<u64>()
     {
         return AroundAnchor::Line(n.max(1));
-    }
-    if s.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(n) = s.parse::<u64>()
-    {
-        return match s.len() {
-            0..=9 => AroundAnchor::Line(n.max(1)),
-            10 => AroundAnchor::TimestampMs((n as i64).saturating_mul(1000)),
-            13 => AroundAnchor::TimestampMs(n as i64),
-            _ => AroundAnchor::TemplateQuery(s.to_string()),
-        };
     }
     if !s.contains('-')
         && s.contains(':')
         && s.len() >= 5
-        && let Some(tod_ms) = parse_time_spec_ms(s, 0).filter(|t| (0..86_400_000).contains(t))
+        && let Some(t) = parse_hms_tod_ms(s)
     {
-        return AroundAnchor::TimeOfDayMs(tod_ms);
+        return AroundAnchor::TimeOfDayMs(t);
+    }
+    if let Some((ms, _)) = parse_leading_timestamp(s.as_bytes()).filter(|&(_, c)| c == s.len()) {
+        return AroundAnchor::TimestampMs(ms);
+    }
+    if matches!(s.len(), 10 | 13 | 16 | 19)
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = s.parse::<i64>()
+    {
+        return AroundAnchor::TimestampMs(match s.len() {
+            10 => n.saturating_mul(1_000),
+            13 => n,
+            16 => n / 1_000,
+            _ => n / 1_000_000,
+        });
     }
     if (s.contains(':') || (s.contains('-') && s.len() >= 10))
         && let Some(ms) = parse_time_spec_ms(s, 0)
@@ -59,10 +71,24 @@ pub fn parse_around_anchor(spec: &str) -> AroundAnchor {
     AroundAnchor::TemplateQuery(s.to_string())
 }
 
+fn find_ranked_template<'a>(digest: &'a FlightDigest, query: &str) -> Option<&'a RankedTemplate> {
+    let q = query.trim();
+    let (q_up, q_lo) = (q.to_ascii_uppercase(), q.to_ascii_lowercase());
+    let is_hex = (4..=16).contains(&q_lo.len()) && q_lo.bytes().all(|b| b.is_ascii_hexdigit());
+    digest.ranked.iter().find(|rt| {
+        rt.display_id == q_up
+            || (is_hex
+                && (rt.cluster.short_id_hex() == q_lo
+                    || format!("{:016x}", rt.sig_hash).starts_with(&q_lo)))
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct AroundSlice {
     pub anchor_desc: String,
     pub target_line: u64,
+    pub bytes_scanned: u64,
+    pub cache_status: &'static str,
     pub entries: Vec<AroundEntry>,
 }
 
@@ -102,41 +128,85 @@ pub fn extract_around_slice(
     context_events: usize,
     use_cache: bool,
 ) -> io::Result<AroundSlice> {
-    let ctx = context_events.clamp(4, 120);
-    let mut anchor = parse_around_anchor(anchor_spec);
+    extract_around_slice_filtered(
+        path,
+        anchor_spec,
+        context_events,
+        &ScanFilter { use_cache, ..Default::default() },
+    )
+}
 
-    if let AroundAnchor::TemplateQuery(ref q) = anchor
-        && let Ok(out) = scan_target_path(path, &ScanFilter { use_cache, ..Default::default() })
-    {
-        let d = crate::rank::build_flight_digest(
-            out.label,
-            out.bytes_total,
-            &out.state,
-            64,
-            out.cache_status,
-            out.scanned_tail_bytes,
-        );
-        let (q_up, q_lo) = (q.to_ascii_uppercase(), q.to_ascii_lowercase());
-        if let Some(rt) = d
-            .ranked
-            .iter()
-            .find(|rt| rt.display_id == q_up || rt.cluster.short_id_hex() == q_lo)
-            .or_else(|| {
-                d.ranked
-                    .iter()
-                    .find(|rt| rt.cluster.template_string().to_ascii_lowercase().contains(&q_lo))
-            })
-        {
-            anchor = AroundAnchor::Line(rt.cluster.first_line);
+pub fn extract_around_slice_filtered(
+    path: &Path,
+    anchor_spec: &str,
+    context_events: usize,
+    filter: &ScanFilter,
+) -> io::Result<AroundSlice> {
+    let ctx = context_events.clamp(1, 120);
+    let trimmed = anchor_spec.trim();
+    let mut anchor = parse_around_anchor(trimmed);
+    let flt = filter.as_ref();
+    let maybe_hex_id = (4..=16).contains(&trimmed.len())
+        && !trimmed.starts_with('L')
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && (trimmed.len() == 4
+            || trimmed.len() >= 14
+            || trimmed.bytes().any(|b| !b.is_ascii_digit()));
+    let mut stdin_replay: Option<crate::stream::StdinReplay> = None;
+    let mut cache_status = if path == Path::new("-") {
+        "stream"
+    } else if path.is_dir() {
+        "dir_scan"
+    } else if filter.use_cache {
+        "unindexed"
+    } else {
+        "bypassed"
+    };
+
+    if matches!(anchor, AroundAnchor::TemplateQuery(_)) || maybe_hex_id {
+        let digest_opt = if path == Path::new("-") {
+            let (replay, st, nb) = crate::stream::scan_stdin_buffered(filter)?;
+            stdin_replay = Some(replay);
+            Some(build_flight_digest("stdin".into(), nb, &st, usize::MAX, "stream", None))
+        } else if let Ok(o) = scan_target_path(path, filter) {
+            cache_status = o.cache_status;
+            Some(build_flight_digest(
+                o.label,
+                o.bytes_total,
+                &o.state,
+                usize::MAX,
+                o.cache_status,
+                o.scanned_tail_bytes,
+            ))
+        } else {
+            None
+        };
+        if let Some(d) = digest_opt {
+            let q_lo = trimmed.to_ascii_lowercase();
+            if let Some(rt) = find_ranked_template(&d, trimmed).or_else(|| {
+                matches!(anchor, AroundAnchor::TemplateQuery(_))
+                    .then(|| {
+                        d.ranked.iter().find(|rt| {
+                            rt.cluster.template_string().to_ascii_lowercase().contains(&q_lo)
+                        })
+                    })
+                    .flatten()
+            }) {
+                anchor = AroundAnchor::Line(rt.cluster.first_line);
+            }
         }
     }
 
-    let reader = open_decoded_reader(path)?;
+    let skip_until_line = match anchor {
+        AroundAnchor::Line(target_l) => target_l.saturating_sub((ctx as u64 + 1) * 96 + 128),
+        _ => 0,
+    };
+
     let mut before_ring: VecDeque<LogicalEvent> = VecDeque::with_capacity(ctx + 1);
     let (mut focus_ev, mut after_vec, mut first_ts_ms) = (None, Vec::with_capacity(ctx), None);
     let (mut fb_before, mut fb_focus, mut fb_after) = (Vec::new(), None, Vec::new());
 
-    stream_events_bounded(reader, |ev| {
+    let mut on_event = |ev: LogicalEvent| -> bool {
         if let Some(ts) = ev.ts_ms {
             first_ts_ms.get_or_insert(ts);
         }
@@ -171,7 +241,11 @@ pub fn extract_around_slice(
                     }
                 },
                 AroundAnchor::TemplateQuery(sub) => {
-                    crate::drain::contains_ascii_nocase(ev.primary_body.as_bytes(), sub.as_bytes())
+                    event_passes_filter(&ev, flt)
+                        && crate::drain::contains_ascii_nocase(
+                            ev.primary_body.as_bytes(),
+                            sub.as_bytes(),
+                        )
                 }
             };
             if hit {
@@ -187,7 +261,34 @@ pub fn extract_around_slice(
             after_vec.push(compact_context_event(ev));
             after_vec.len() < ctx
         }
-    });
+    };
+
+    let bytes_scanned = if let Some(replay) = stdin_replay {
+        let mut rdr = replay.into_reader();
+        stream_events_try(rdr.as_mut(), 1, skip_until_line, None, |ev| Ok(on_event(ev)))?.1
+    } else if path.is_dir() {
+        let walk = collect_log_files_list(path)?;
+        let (mut cum_line, mut bytes_acc) = (1u64, 0u64);
+        for fp in &walk.files {
+            if probe_path_handoff(fp).is_some() {
+                continue;
+            }
+            let Ok(mut rdr) = open_decoded_reader(fp) else { continue };
+            let (next_line, nb, cont) =
+                stream_events_try(rdr.as_mut(), cum_line, skip_until_line, None, |ev| {
+                    Ok(on_event(ev))
+                })?;
+            cum_line = next_line;
+            bytes_acc += nb;
+            if !cont {
+                break;
+            }
+        }
+        bytes_acc
+    } else {
+        let mut reader = open_decoded_reader(path)?;
+        stream_events_try(reader.as_mut(), 1, skip_until_line, None, |ev| Ok(on_event(ev)))?.1
+    };
 
     if focus_ev.is_none()
         && let Some(fb) = fb_focus
@@ -199,10 +300,11 @@ pub fn extract_around_slice(
         return Ok(AroundSlice {
             anchor_desc: anchor_spec.to_string(),
             target_line: 0,
+            bytes_scanned,
+            cache_status,
             entries: Vec::new(),
         });
     };
-
     let target_line = focus.start_line;
     let anchor_desc = focus.ts_ms.map_or_else(
         || format!("line {target_line}"),
@@ -212,7 +314,7 @@ pub fn extract_around_slice(
     collapse_context_run(before_ring.make_contiguous(), false, &mut entries);
     entries.push(AroundEntry::from_event(&focus, true));
     collapse_context_run(&after_vec, true, &mut entries);
-    Ok(AroundSlice { anchor_desc, target_line, entries })
+    Ok(AroundSlice { anchor_desc, target_line, bytes_scanned, cache_status, entries })
 }
 
 fn compact_context_event(mut ev: LogicalEvent) -> LogicalEvent {
@@ -252,52 +354,111 @@ fn flush_bg_run(bg_run: &mut Vec<&LogicalEvent>, out: &mut Vec<AroundEntry>) {
     }
 }
 
-fn stream_events_bounded<F: FnMut(LogicalEvent) -> bool>(mut reader: Box<dyn Read>, mut on_ev: F) {
+fn stream_events_try<F: FnMut(LogicalEvent) -> io::Result<bool>>(
+    reader: &mut dyn Read,
+    start_line_no: u64,
+    skip_until_line: u64,
+    grep_pat: Option<&[u8]>,
+    mut on_ev: F,
+) -> io::Result<(u64, u64, bool)> {
     let (mut buf, mut carry, mut stitcher) =
         (vec![0u8; 128 * 1024], Vec::with_capacity(4096), EventStitcher::new());
-    let (mut line_no, mut keep_going) = (1u64, true);
+    let (mut line_no, mut bytes_read, mut keep_going, mut delim_opt, mut skipped_tail_bytes) =
+        (start_line_no, 0u64, true, None::<u8>, false);
 
     while keep_going {
-        let Some(n) = reader.read(&mut buf).ok().filter(|&n| n > 0) else { break };
+        let mut hit_eof = false;
+        let n = if delim_opt.is_none() {
+            let (filled, eof, _) = crate::stream::read_probe_64k(reader, &mut buf);
+            hit_eof = eof;
+            filled
+        } else {
+            reader.read(&mut buf).unwrap_or(0)
+        };
+        if n == 0 {
+            break;
+        }
+        bytes_read += n as u64;
+        let delim = *delim_opt.get_or_insert_with(|| {
+            detect_line_delim(&buf[..n.min(65_536)], hit_eof && n <= 65_536)
+        });
         let mut pos = 0usize;
+        if line_no < skip_until_line && carry.is_empty() {
+            let (mut adv, mut reached) = (0usize, false);
+            for rel in memchr::memchr_iter(delim, &buf[..n]) {
+                line_no += 1;
+                adv = rel + 1;
+                if line_no >= skip_until_line {
+                    reached = true;
+                    break;
+                }
+            }
+            if !reached {
+                skipped_tail_bytes = adv < n;
+                if hit_eof {
+                    break;
+                }
+                continue;
+            }
+            skipped_tail_bytes = false;
+            pos = adv;
+        }
         while pos < n && keep_going {
-            if let Some(rel) = memchr::memchr(b'\n', &buf[pos..n]) {
+            if let Some(rel) = memchr::memchr(delim, &buf[pos..n]) {
+                skipped_tail_bytes = false;
                 let seg = &buf[pos..pos + rel];
                 let raw: &[u8] = if carry.is_empty() {
-                    seg.strip_suffix(b"\r").unwrap_or(seg)
+                    crate::stream::strip_trail_cr(seg, delim)
                 } else {
                     carry.extend_from_slice(
                         &seg[..seg.len().min((256 * 1024usize).saturating_sub(carry.len()))],
                     );
-                    if carry.last() == Some(&b'\r') {
+                    if delim == b'\n' && carry.last() == Some(&b'\r') {
                         carry.pop();
                     }
                     carry.as_slice()
                 };
-                if let Some(ev) = stitcher.push_line(line_no, raw) {
-                    keep_going = on_ev(ev);
+                if line_no >= skip_until_line
+                    && let Some(ev) = stitcher.push_line_with_grep(line_no, raw, grep_pat)
+                {
+                    keep_going = on_ev(ev)?;
                 }
                 carry.clear();
                 line_no += 1;
                 pos += rel + 1;
-            } else {
+            } else if line_no >= skip_until_line {
                 let seg = &buf[pos..n];
                 carry.extend_from_slice(
                     &seg[..seg.len().min((256 * 1024usize).saturating_sub(carry.len()))],
                 );
                 break;
+            } else {
+                skipped_tail_bytes = true;
+                break;
             }
         }
+        if hit_eof {
+            break;
+        }
     }
-    if keep_going
-        && !carry.is_empty()
-        && let Some(ev) = stitcher.push_line(line_no, carry.strip_suffix(b"\r").unwrap_or(&carry))
-    {
-        keep_going = on_ev(ev);
+    if keep_going && skipped_tail_bytes && carry.is_empty() {
+        line_no += 1;
+    }
+    if keep_going && !carry.is_empty() && line_no >= skip_until_line {
+        let tail = if delim_opt != Some(b'\r') {
+            carry.strip_suffix(b"\r").unwrap_or(&carry)
+        } else {
+            carry.as_slice()
+        };
+        if let Some(ev) = stitcher.push_line_with_grep(line_no, tail, grep_pat) {
+            keep_going = on_ev(ev)?;
+        }
+        line_no += 1;
     }
     if keep_going && let Some(ev) = stitcher.finish() {
-        let _ = on_ev(ev);
+        keep_going = on_ev(ev)?;
     }
+    Ok((line_no, bytes_read, keep_going))
 }
 
 #[derive(Clone, Debug)]
@@ -354,24 +515,17 @@ pub fn diff_drain_states(
             if (rx >= 50 && bc.count >= 10)
                 || (bc.severity >= Severity::Warn && rx >= 25 && bc.count >= 3)
             {
-                push(
-                    "volume_spike",
-                    bc,
-                    gc.count,
-                    bc.count,
-                    rx,
-                    bc.sample_body.clone(),
-                    bc.first_line,
-                );
+                let smp = bc.sample_body.clone();
+                push("volume_spike", bc, gc.count, bc.count, rx, smp, bc.first_line);
             }
         } else {
-            let kind = if bc.severity >= Severity::Warn || bc.is_multiline {
+            let k = if bc.severity >= Severity::Warn || bc.is_multiline {
                 "new_failure"
             } else {
                 "new_template"
             };
             let smp = bc.sample_multiline.clone().unwrap_or_else(|| bc.sample_body.clone());
-            push(kind, bc, 0, bc.count, bc.count.saturating_mul(10), smp, bc.first_line);
+            push(k, bc, 0, bc.count, bc.count.saturating_mul(10), smp, bc.first_line);
         }
     }
     for gc in &good.clusters {
@@ -379,122 +533,598 @@ pub fn diff_drain_states(
             push("missing_milestone", gc, gc.count, 0, 0, gc.sample_body.clone(), 0);
         }
     }
-    let rank_kind = |k: &str| match k {
+    let rk = |k: &str| match k {
         "new_failure" => 4,
         "volume_spike" => 3,
         "missing_milestone" => 2,
         _ => 1,
     };
     items.sort_by(|a, b| {
-        rank_kind(b.kind)
-            .cmp(&rank_kind(a.kind))
-            .then_with(|| b.severity.cmp(&a.severity))
-            .then_with(|| b.bad_count.cmp(&a.bad_count))
+        (rk(b.kind), b.severity, b.bad_count).cmp(&(rk(a.kind), a.severity, a.bad_count))
     });
     items.truncate(budget.max(8));
+    let (good_events, bad_events) = (good.total_events, bad.total_events);
     LogDiffReport {
         good_label,
         bad_label,
-        good_events: good.total_events,
-        bad_events: bad.total_events,
+        good_events,
+        bad_events,
         shared_templates: shared,
         items,
     }
 }
 
-/// Companion jump (`zlog raw <T#|hash> <file>`): delegates to `zrg` on `PATH` or streams internally.
+/// Companion jump (`zlog raw <T#|hash> <file|dir|->`): delegates to `zrg` on `PATH` or streams internally.
 pub fn emit_raw_template_matches(
     digest: &FlightDigest,
     template_query: &str,
     path: &Path,
+    filter: &ScanFilter,
     limit: usize,
     out: &mut dyn Write,
 ) -> io::Result<usize> {
-    let (q_up, q_lo) =
-        (template_query.trim().to_ascii_uppercase(), template_query.trim().to_ascii_lowercase());
-    let Some(rt) = digest.ranked.iter().find(|rt| {
-        rt.display_id == q_up
-            || rt.cluster.short_id_hex() == q_lo
-            || format!("{:016x}", rt.sig_hash).starts_with(&q_lo)
-    }) else {
+    emit_raw_template_matches_mode(
+        digest,
+        template_query,
+        path,
+        filter,
+        limit,
+        crate::render::OutputMode::Human { color: false },
+        out,
+    )
+}
+
+#[derive(Default)]
+struct RawJsonStreamer {
+    started: bool,
+    matched: usize,
+    scratch: String,
+}
+
+impl RawJsonStreamer {
+    fn write_header(
+        &mut self,
+        out: &mut dyn Write,
+        digest: &FlightDigest,
+        display_id: &str,
+        sig_hash: u64,
+    ) -> io::Result<()> {
+        if self.started {
+            return Ok(());
+        }
+        self.started = true;
+        self.scratch.clear();
+        self.scratch
+            .push_str("{\"schema_version\":1,\"tool\":\"zlog\",\"mode\":\"raw\",\"source\":\"");
+        crate::sys::json_escape_into(&mut self.scratch, &digest.source_label);
+        self.scratch.push_str("\",\"template_id\":\"");
+        crate::sys::json_escape_into(&mut self.scratch, display_id);
+        let _ = write!(self.scratch, "\",\"sig_hash\":\"{sig_hash:016x}\",\"matches\":[");
+        out.write_all(self.scratch.as_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_row(
+        &mut self,
+        out: &mut dyn Write,
+        digest: &FlightDigest,
+        display_id: &str,
+        sig_hash: u64,
+        file_lbl: Option<&str>,
+        lno: u64,
+        text: &str,
+    ) -> io::Result<()> {
+        self.write_header(out, digest, display_id, sig_hash)?;
+        self.scratch.clear();
+        if self.matched > 0 {
+            self.scratch.push(',');
+        }
+        self.scratch.push('{');
+        if let Some(f) = file_lbl {
+            self.scratch.push_str("\"file\":\"");
+            crate::sys::json_escape_into(&mut self.scratch, &sanitize_tty_str(f, false));
+            self.scratch.push_str("\",");
+        }
+        let _ = write!(self.scratch, "\"line\":{lno},\"text\":\"");
+        crate::sys::json_escape_into(&mut self.scratch, &sanitize_tty_str(text, false));
+        self.scratch.push_str("\"}");
+        out.write_all(self.scratch.as_bytes())?;
+        if self.scratch.capacity() > 64 * 1024 {
+            self.scratch = String::with_capacity(1024);
+        }
+        self.matched += 1;
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        out: &mut dyn Write,
+        digest: &FlightDigest,
+        display_id: &str,
+        sig_hash: u64,
+    ) -> io::Result<usize> {
+        self.write_header(out, digest, display_id, sig_hash)?;
+        writeln!(out, "],\"matched\":{}}}", self.matched)?;
+        Ok(self.matched)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_raw_line(
+    out: &mut dyn Write,
+    digest: &FlightDigest,
+    display_id: &str,
+    sig_hash: u64,
+    file_lbl: Option<&str>,
+    lno: u64,
+    text: &str,
+    mode: crate::render::OutputMode,
+    json_stream: &mut RawJsonStreamer,
+) -> io::Result<()> {
+    match mode {
+        crate::render::OutputMode::Json => {
+            json_stream.emit_row(out, digest, display_id, sig_hash, file_lbl, lno, text)
+        }
+        crate::render::OutputMode::Llm => {
+            let body = crate::render::fmt_tty_str(text, true);
+            match file_lbl {
+                Some(f) => writeln!(out, "{}:{lno}:{body}", crate::render::to_plain_ascii(f)),
+                None => writeln!(out, "{lno}:{body}"),
+            }
+        }
+        crate::render::OutputMode::Human { .. } => {
+            let body = sanitize_tty_str(text, true);
+            match file_lbl {
+                Some(f) => writeln!(out, "{}:{lno}:{body}", sanitize_tty_str(f, true)),
+                None => writeln!(out, "{lno}:{body}"),
+            }
+        }
+    }
+}
+
+pub fn emit_raw_template_matches_mode(
+    digest: &FlightDigest,
+    template_query: &str,
+    path: &Path,
+    filter: &ScanFilter,
+    limit: usize,
+    mode: crate::render::OutputMode,
+    out: &mut dyn Write,
+) -> io::Result<usize> {
+    if path.is_dir() {
+        let cap = limit.max(1);
+        let Some(rt) = find_ranked_template(digest, template_query) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "template `{template_query}` not found in digest (pass T1, T2, or 4-hex ID)"
+                ),
+            ));
+        };
+        let flt = filter.as_ref();
+        let grep_pat = flt.grep_sub.map(str::as_bytes);
+        let walk = collect_log_files_list(path)?;
+        let (mut cum_line, mut matched, mut json_stream) =
+            (1u64, 0usize, RawJsonStreamer::default());
+        for fp in &walk.files {
+            if probe_path_handoff(fp).is_some() {
+                continue;
+            }
+            let Ok(mut rdr) = open_decoded_reader(fp) else { continue };
+            let lbl = rel_file_label(path, fp);
+            let (next_line, _, cont) =
+                stream_events_try(rdr.as_mut(), cum_line, 0, grep_pat, |ev| {
+                    if event_passes_filter(&ev, flt) && rt.cluster.matches_event(&ev) {
+                        let text = ev.full_text.as_deref().unwrap_or(&ev.primary_body);
+                        write_raw_line(
+                            out,
+                            digest,
+                            &rt.display_id,
+                            rt.sig_hash,
+                            Some(&lbl),
+                            ev.start_line,
+                            text,
+                            mode,
+                            &mut json_stream,
+                        )?;
+                        matched += 1;
+                    }
+                    Ok(matched < cap)
+                })?;
+            cum_line = next_line;
+            if !cont {
+                break;
+            }
+        }
+        if mode == crate::render::OutputMode::Json {
+            return json_stream.finish(out, digest, &rt.display_id, rt.sig_hash);
+        }
+        return Ok(matched);
+    }
+    let reader = open_decoded_reader(path)?;
+    emit_raw_template_matches_with_reader_mode(
+        digest,
+        template_query,
+        Some(path),
+        reader,
+        filter,
+        limit,
+        mode,
+        out,
+    )
+}
+
+pub fn emit_raw_template_matches_with_reader(
+    digest: &FlightDigest,
+    template_query: &str,
+    file_path: Option<&Path>,
+    reader: Box<dyn Read>,
+    filter: &ScanFilter,
+    limit: usize,
+    out: &mut dyn Write,
+) -> io::Result<usize> {
+    emit_raw_template_matches_with_reader_mode(
+        digest,
+        template_query,
+        file_path,
+        reader,
+        filter,
+        limit,
+        crate::render::OutputMode::Human { color: false },
+        out,
+    )
+}
+
+fn prefix_may_hide_raw_literal(fh: &fs::File, limit: u64, lit: &str) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    if limit > 8 * 1024 * 1024 {
+        return true;
+    }
+    let synth_risk = lit.starts_with("error=") || lit.ends_with(':') || lit.contains('=');
+    let mut buf = [0u8; 65_536];
+    let (mut off, mut prev_bs) = (0u64, false);
+    while off < limit {
+        let want = ((limit - off) as usize).min(buf.len());
+        let got = pread_full(fh, &mut buf[..want], off).unwrap_or(0);
+        if got == 0 {
+            return true;
+        }
+        let chunk = &buf[..got];
+        if memchr::memchr(0x1b, chunk).is_some()
+            || (synth_risk && memchr::memchr(b'{', chunk).is_some())
+            || (prev_bs && matches!(chunk[0], b'u' | b'b' | b'f'))
+            || memchr::memmem::find(chunk, b"\\u").is_some()
+            || memchr::memmem::find(chunk, b"\\b").is_some()
+            || memchr::memmem::find(chunk, b"\\f").is_some()
+        {
+            return true;
+        }
+        prev_bs = chunk[got - 1] == b'\\';
+        off += got as u64;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_raw_template_matches_with_reader_mode(
+    digest: &FlightDigest,
+    template_query: &str,
+    file_path: Option<&Path>,
+    mut reader: Box<dyn Read>,
+    filter: &ScanFilter,
+    limit: usize,
+    mode: crate::render::OutputMode,
+    out: &mut dyn Write,
+) -> io::Result<usize> {
+    let cap = limit.max(1);
+    let Some(rt) = find_ranked_template(digest, template_query) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("template `{template_query}` not found in digest (pass T1, T2, or 4-hex ID)"),
         ));
     };
+    let flt = filter.as_ref();
 
     let lit = rt.cluster.best_static_literal();
-    if detect_compression(path, &[]) == CompressionKind::None
+    if filter.is_unfiltered()
+        && let Some(path) = file_path
+        && path != Path::new("-")
+        && !path.is_dir()
+        && !rt.cluster.is_multiline
         && lit.len() >= 4
-        && let Some(zrg_bin) = find_companion_bin("zrg")
-        && let Ok(mut child) = Command::new(zrg_bin)
-            .args(["-n", "-F", "--color=never", "-m", &limit.max(1).to_string(), "-e", &lit, "--"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        && let Ok((fh, _)) = open_regular_ro(path)
     {
-        let mut raw_out = Vec::new();
-        if let Some(so) = child.stdout.take() {
-            let _ = so.take(1024 * 1024).read_to_end(&mut raw_out);
-        }
-        if child.wait().is_ok_and(|s| s.success()) && !raw_out.is_empty() {
-            let mut count = 0usize;
-            for line in String::from_utf8_lossy(&raw_out).lines().take(limit.max(1)) {
-                writeln!(out, "{}", sanitize_tty_str(line, true))?;
-                count += 1;
+        let mut probe_buf = [0u8; 8192];
+        let np = pread_full(&fh, &mut probe_buf, 0).unwrap_or(0);
+        let probe = &probe_buf[..np];
+        let is_utf16 = probe.starts_with(b"\xff\xfe") || probe.starts_with(b"\xfe\xff");
+        let bad_raw = memchr::memchr(b'\0', probe).is_some()
+            || (memchr::memchr(b'\r', probe).is_some() && memchr::memchr(b'\n', probe).is_none());
+        if detect_compression(path, probe) == CompressionKind::None
+            && !is_utf16
+            && !bad_raw
+            && !is_continuation_raw_line(rt.cluster.sample_body.as_bytes())
+            && let Some(zrg_bin) = find_companion_bin("zrg")
+        {
+            let probe_cap = cap.saturating_mul(8).max(64);
+            let check_next_line = digest.total_physical_lines > digest.total_events;
+            if let Ok(mut child) = Command::new(zrg_bin)
+                .args([
+                    "-n",
+                    "-b",
+                    "-F",
+                    "--color=never",
+                    "-m",
+                    &probe_cap.to_string(),
+                    "-e",
+                    lit,
+                    "--",
+                ])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let mut raw_out = Vec::new();
+                if let Some(so) = child.stdout.take() {
+                    let _ = so.take(2 * 1024 * 1024).read_to_end(&mut raw_out);
+                }
+                let hit_byte_cap = raw_out.len() >= 2 * 1024 * 1024;
+                if let Ok(status) = child.wait() {
+                    let cluster_total = usize::try_from(rt.cluster.count).unwrap_or(usize::MAX);
+                    let (mut staged_n, mut total_m, mut cands, mut ambiguous) =
+                        (0usize, 0usize, 0usize, false);
+                    let mut max_staged_byte_off = 0u64;
+                    let (mut scratch, mut staged, mut json_staged) =
+                        (Vec::new(), Vec::new(), RawJsonStreamer::default());
+                    let valid_out = if hit_byte_cap {
+                        match memchr::memrchr(b'\n', &raw_out) {
+                            Some(p) => &raw_out[..=p],
+                            None => &[],
+                        }
+                    } else {
+                        &raw_out[..]
+                    };
+                    let mut next_probe = [0u8; 520];
+                    for line in valid_out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                        cands += 1;
+                        let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        let Some(c1) = memchr::memchr(b':', line) else {
+                            ambiguous = true;
+                            break;
+                        };
+                        let rest1 = &line[c1 + 1..];
+                        let Some(c2) = memchr::memchr(b':', rest1) else {
+                            ambiguous = true;
+                            break;
+                        };
+                        let (Ok(lno), Ok(byte_off)) = (
+                            core::str::from_utf8(&line[..c1]).unwrap_or("").parse::<u64>(),
+                            core::str::from_utf8(&rest1[..c2]).unwrap_or("").parse::<u64>(),
+                        ) else {
+                            ambiguous = true;
+                            break;
+                        };
+                        if lno < rt.cluster.first_line || lno > rt.cluster.last_line {
+                            continue;
+                        }
+                        let raw_slice = &rest1[c2 + 1..];
+                        let raw_body = if lno == 1 {
+                            raw_slice.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw_slice)
+                        } else {
+                            raw_slice
+                        };
+                        if lno > 1 {
+                            match crate::multiline::classify_line_shape(raw_body) {
+                                crate::multiline::LineShape::Empty => continue,
+                                crate::multiline::LineShape::AlwaysContinuation => {
+                                    let look = byte_off.min(520) as usize;
+                                    let nrp = if look > 0 {
+                                        pread_full(
+                                            &fh,
+                                            &mut next_probe[..look],
+                                            byte_off - look as u64,
+                                        )
+                                        .unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    let Some(without_lf) = next_probe[..nrp].strip_suffix(b"\n")
+                                    else {
+                                        ambiguous = true;
+                                        break;
+                                    };
+                                    let without_eol =
+                                        without_lf.strip_suffix(b"\r").unwrap_or(without_lf);
+                                    let prev_start = memchr::memrchr(b'\n', without_eol)
+                                        .map(|p| p + 1)
+                                        .or_else(|| (byte_off == look as u64).then_some(0));
+                                    let Some(ps) = prev_start else {
+                                        ambiguous = true;
+                                        break;
+                                    };
+                                    let mut prev_ln = &without_eol[ps..];
+                                    if byte_off == look as u64 && ps == 0 {
+                                        prev_ln = prev_ln
+                                            .strip_prefix(b"\xef\xbb\xbf")
+                                            .unwrap_or(prev_ln);
+                                    }
+                                    if matches!(
+                                        crate::multiline::classify_line_shape(prev_ln),
+                                        crate::multiline::LineShape::StandaloneHeader
+                                    ) && prev_ln.len() + 1 + raw_body.len()
+                                        < crate::multiline::MAX_EVENT_BYTES
+                                    {
+                                        continue;
+                                    }
+                                    ambiguous = true;
+                                    break;
+                                }
+                                crate::multiline::LineShape::Other(_) => {
+                                    ambiguous = true;
+                                    break;
+                                }
+                                crate::multiline::LineShape::StandaloneHeader => {}
+                            }
+                        }
+                        let clean_raw = crate::simd::strip_ansi(raw_body, &mut scratch);
+                        if check_next_line && raw_body.len() + 1 < crate::multiline::MAX_EVENT_BYTES
+                        {
+                            let end_off = byte_off.saturating_add(raw_slice.len() as u64);
+                            let nr = pread_full(&fh, &mut next_probe, end_off).unwrap_or(0);
+                            if nr > 0 {
+                                let mut tail = &next_probe[..nr];
+                                if tail.first() == Some(&b'\r') {
+                                    tail = &tail[1..];
+                                }
+                                if tail.first() != Some(&b'\n') {
+                                    ambiguous = true;
+                                    break;
+                                }
+                                tail = &tail[1..];
+                                if !tail.is_empty() {
+                                    let full_nl = memchr::memchr(b'\n', tail);
+                                    let nl_end = full_nl.unwrap_or(tail.len());
+                                    let next_ln = tail[..nl_end]
+                                        .strip_suffix(b"\r")
+                                        .unwrap_or(&tail[..nl_end]);
+                                    let fits_span = raw_body.len() + 1 + next_ln.len()
+                                        < crate::multiline::MAX_EVENT_BYTES;
+                                    if full_nl.is_none() && nr == next_probe.len() {
+                                        if fits_span {
+                                            ambiguous = true;
+                                            break;
+                                        }
+                                    } else if crate::multiline::is_effectively_empty_line(next_ln) {
+                                        if crate::multiline::line_can_bridge_blank(clean_raw) {
+                                            ambiguous = true;
+                                            break;
+                                        }
+                                    } else if fits_span
+                                        && crate::multiline::is_continuation_after(
+                                            Some(raw_body),
+                                            next_ln,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        let p = parse_line(clean_raw);
+                        if p.json_stack.is_some() {
+                            ambiguous = true;
+                            break;
+                        }
+                        let bb = p.body_bytes();
+                        let primary_body = clamp_utf8(bb, 4096);
+                        let full_text = (bb.len() > 4096)
+                            .then(|| clamp_utf8(bb, crate::multiline::MAX_EVENT_BYTES));
+                        let ev = LogicalEvent {
+                            start_line: lno,
+                            line_count: 1,
+                            ts_ms: p.ts_ms,
+                            severity: p.severity,
+                            primary_body,
+                            full_text,
+                            is_multiline: false,
+                            grep_matched: None,
+                        };
+                        if rt.cluster.matches_event(&ev) {
+                            total_m += 1;
+                            if (total_m == 1 && lno != rt.cluster.first_line)
+                                || total_m > cluster_total
+                            {
+                                ambiguous = true;
+                                break;
+                            }
+                            if staged_n < cap {
+                                let text = ev.full_text.as_deref().unwrap_or(&ev.primary_body);
+                                write_raw_line(
+                                    &mut staged,
+                                    digest,
+                                    &rt.display_id,
+                                    rt.sig_hash,
+                                    None,
+                                    lno,
+                                    text,
+                                    mode,
+                                    &mut json_staged,
+                                )?;
+                                staged_n += 1;
+                                max_staged_byte_off = byte_off;
+                                if staged.len() > 2 * 1024 * 1024 {
+                                    ambiguous = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let expected = cap.min(cluster_total);
+                    let saw_eof = !hit_byte_cap && cands < probe_cap;
+                    let count_ok = if saw_eof {
+                        total_m == cluster_total
+                    } else {
+                        staged_n >= cap
+                            && total_m <= cluster_total
+                            && !prefix_may_hide_raw_literal(&fh, max_staged_byte_off, lit)
+                    };
+                    if !ambiguous
+                        && count_ok
+                        && staged_n >= expected
+                        && status.code().is_some_and(|c| c <= 1)
+                    {
+                        if mode == crate::render::OutputMode::Json {
+                            json_staged.finish(&mut staged, digest, &rt.display_id, rt.sig_hash)?;
+                        }
+                        out.write_all(&staged)?;
+                        return Ok(staged_n);
+                    }
+                }
             }
-            return Ok(count);
         }
     }
-
-    let reader = open_decoded_reader(path)?;
-    let (target_sig, mut matched, mut probe) = (rt.sig_hash, 0usize, DrainState::new());
-    stream_events_bounded(reader, |mut ev| {
-        probe.reset_single_probe();
-        let line_no = ev.start_line;
-        let full_opt = ev.full_text.take();
-        let lit_hit = !lit.is_empty()
-            && crate::drain::contains_ascii_nocase(
-                full_opt.as_deref().unwrap_or(&ev.primary_body).as_bytes(),
-                lit.as_bytes(),
-            );
-        let body_save = full_opt.is_none().then(|| ev.primary_body.clone());
-        probe.ingest_event(ev, crate::drain::FilterRef::default());
-        if probe.clusters.first().is_some_and(|c| c.sig_hash == target_sig || lit_hit) {
-            let _ = writeln!(
+    let (mut matched, mut json_stream) = (0usize, RawJsonStreamer::default());
+    stream_events_try(reader.as_mut(), 1, 0, flt.grep_sub.map(str::as_bytes), |ev| {
+        if event_passes_filter(&ev, flt) && rt.cluster.matches_event(&ev) {
+            let text = ev.full_text.as_deref().unwrap_or(&ev.primary_body);
+            write_raw_line(
                 out,
-                "{line_no}:{}",
-                sanitize_tty_str(full_opt.as_deref().or(body_save.as_deref()).unwrap_or(""), true)
-            );
+                digest,
+                &rt.display_id,
+                rt.sig_hash,
+                None,
+                ev.start_line,
+                text,
+                mode,
+                &mut json_stream,
+            )?;
             matched += 1;
         }
-        matched < limit.max(1)
-    });
+        Ok(matched < cap)
+    })?;
+    if mode == crate::render::OutputMode::Json {
+        return json_stream.finish(out, digest, &rt.display_id, rt.sig_hash);
+    }
     Ok(matched)
 }
 
 /// Searches `PATH` ONLY (skipping empty, `.` and relative segments — never CWD or sibling binary dir!).
 pub fn find_companion_bin(name: &str) -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
-        if dir.as_os_str().is_empty() || dir == Path::new(".") || !dir.is_absolute() {
-            continue;
-        }
-        let cand = dir.join(&bin_name);
-        if let Ok(meta) = fs::metadata(&cand)
-            && meta.is_file()
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if (meta.permissions().mode() & 0o111) == 0 {
-                    continue;
-                }
-            }
-            return Some(cand);
-        }
-    }
-    None
+    let bin = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|d| !d.as_os_str().is_empty() && d != Path::new(".") && d.is_absolute())
+        .map(|d| d.join(&bin))
+        .find(|cand| {
+            fs::metadata(cand).is_ok_and(|m| {
+                #[cfg(unix)]
+                let exec = (std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111) != 0;
+                #[cfg(not(unix))]
+                let exec = true;
+                m.is_file() && exec
+            })
+        })
 }

@@ -1371,3 +1371,2909 @@ fn offline_file_url_self_update_and_autoupdate_roundtrip() {
     assert!(!bad_trav.status.success());
     assert!(String::from_utf8_lossy(&bad_trav.stderr).contains("unsafe paths"));
 }
+
+#[test]
+fn round1_universal_severity_timestamps_jsonl_and_dynamic_masking() {
+    let cases: &[(&str, Severity, bool)] = &[
+        ("2026-12-01 10:00:00,123 [main] ERROR com.x.Foo - boom", Severity::Error, true),
+        ("ERROR:root:python root failure", Severity::Error, false),
+        ("2026-12-30T10:00:00.123456789Z stderr F panic in pod", Severity::Fatal, true),
+        ("2026-12-30T10:00:00.123456789Z stdout P WARN retryable", Severity::Warn, true),
+        ("E1230 10:00:00.123456 12345 server.cc:42] rpc failed", Severity::Error, true),
+        ("<34>1 2026-12-30T10:00:00Z host app 1 - CRITICAL disk full", Severity::Fatal, true),
+        ("2026-12-30 19:36:04 -0500 ERROR tz space separated", Severity::Error, true),
+        ("time=2026-12-30T10:00:00Z level=ERROR msg=\"go slog\"", Severity::Error, true),
+        ("time=\"2026-12-30T10:00:00Z\" level=warning msg=\"logrus\"", Severity::Warn, true),
+        ("time=2026-12-30T10:00:00Z msg=\"hello\" lvl=warn", Severity::Warn, true),
+        ("10.0.0.1 - - [10/Oct/2026:13:55:36 -0700] \"GET /\" 500 42 ERROR", Severity::Error, true),
+        (
+            r#"{"log":"2026-12-30T10:00:02Z ERROR db timeout\n","stream":"stderr","time":"2026-12-30T10:00:02.100Z"}"#,
+            Severity::Error,
+            true,
+        ),
+        (
+            r#"{"asctime":"2026-12-30 10:00:03,456","levelname":"WARNING","message":"slow query"}"#,
+            Severity::Warn,
+            true,
+        ),
+        (
+            r#"{"@t":"2026-12-30T10:00:04Z","@l":"Fatal","@mt":"Unhandled crash"}"#,
+            Severity::Fatal,
+            true,
+        ),
+        (
+            r#"{"Timestamp":"2026-12-30T10:00:05Z","severityText":"ERROR","body":"otel boom"}"#,
+            Severity::Error,
+            true,
+        ),
+        (r#"{"time":1798624806000,"level":50,"msg":"bunyan err"}"#, Severity::Error, true),
+        (r#"{"time":1798624806000,"level":60,"msg":"bunyan fatal"}"#, Severity::Fatal, true),
+        (
+            r#"{"t":{"$date":"2026-12-30T10:00:07.000Z"},"s":"E","msg":"mongo error"}"#,
+            Severity::Error,
+            true,
+        ),
+    ];
+    for &(line, want_sev, want_ts) in cases {
+        let p = parse_line(line.as_bytes());
+        assert_eq!(p.severity, want_sev, "severity mismatch on `{line}`");
+        assert_eq!(p.ts_ms.is_some(), want_ts, "ts presence mismatch on `{line}`");
+    }
+
+    // Syslog RFC3164 year rollover: Dec 31 evaluated on Jan 1 must roll back 1 year
+    let jan1_2027_ms = zenlog::simd::parse_time_spec_ms("2027-01-01T00:10:00Z", 0).unwrap();
+    let (dec31_ms, _) =
+        zenlog::simd::parse_bsd_syslog_ts_at(b"Dec 31 23:55:00 web01 err", jan1_2027_ms, 0)
+            .unwrap();
+    assert!(
+        dec31_ms < jan1_2027_ms,
+        "RFC3164 Dec 31 must roll back to 2026 when now is Jan 1 2027"
+    );
+
+    // Zoneless local-time relative `--since 15m`
+    let now_utc = zenlog::simd::parse_time_spec_ms("2026-12-30T15:00:00Z", 0).unwrap();
+    let local_off = zenlog::sys::local_utc_offset_ms();
+    let local_wall = zenlog::simd::format_ts_ms_utc(now_utc - 5 * 60_000 + local_off);
+    let zoneless_line = format!("{} ERROR recent local failure\n", &local_wall[..19]);
+    let since_15m = zenlog::simd::parse_time_spec_ms("15m", now_utc).unwrap();
+    let (st_loc, _) = scan_reader_streaming(
+        &mut std::io::Cursor::new(zoneless_line.as_bytes()),
+        0,
+        &ScanFilter { since_ms: Some(since_15m), ..Default::default() },
+    );
+    assert_eq!(st_loc.total_events, 1, "zoneless local timestamp must match --since 15m");
+
+    // Dynamic atom masking: standalone HH:MM:SS, CLF, IPv6, MAC, compound durations, µs & μs
+    let sample = "\
+INFO peer 2001:db8::1 link fe80::1 lo ::1 mac aa:bb:cc:dd:ee:ff at 12:34:56.789 clf 10/Oct/2026:13:55:36 dur 1m30s 2h15m 500\u{00b5}s 500\u{03bc}s\n\
+INFO peer 2001:db8::9 link fe80::2 lo ::1 mac 00:11:22:33:44:55 at 23:59:58.001 clf 11/Oct/2026:09:12:00 dur 4m10s 1h05m 250\u{00b5}s 900\u{03bc}s\n";
+    let (st_mask, _) = scan_reader_streaming(
+        &mut std::io::Cursor::new(sample.as_bytes()),
+        0,
+        &ScanFilter::default(),
+    );
+    assert_eq!(st_mask.clusters.len(), 1);
+    let tpl = st_mask.clusters[0].template_string();
+    assert_eq!(
+        tpl,
+        "peer <IP> link <IP> lo <IP> mac <MAC> at <TS> clf <TS> dur <DUR> <DUR> <DUR> <DUR>"
+    );
+}
+
+#[test]
+fn round1_failed_log_cache_utf16_cr_only_and_generalized_raw() {
+    let scratch = TestScratchDir::new("r1-cache-enc");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Failed log ending in ERROR caches exact unchanged hits (`append_safe = false`)
+    let err_log = scratch.path().join("failed.log");
+    let mut content = String::new();
+    for i in 0..200 {
+        content.push_str(&format!("2026-12-30T10:00:00Z INFO healthy line {i}\n"));
+    }
+    content.push_str("2026-12-30T10:01:00Z ERROR fatal crash at tail\n");
+    fs::write(&err_log, &content).unwrap();
+
+    let zlog = std::path::PathBuf::from(env!("CARGO_BIN_EXE_zlog"));
+    let run_json = |p: &Path| -> String {
+        let out = std::process::Command::new(&zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("--json")
+            .arg(p)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let j1 = run_json(&err_log);
+    assert!(j1.contains("\"cache_status\":\"cold_scan\""), "got: {j1}");
+    let j2 = run_json(&err_log);
+    assert!(j2.contains("\"cache_status\":\"hit\""), "unchanged failed log must hit cache: {j2}");
+    // Appending after an unsafe ERROR tail must rescan cleanly instead of corrupting seam
+    let mut f = OpenOptions::new().append(true).open(&err_log).unwrap();
+    f.write_all(b"  at stack::frame (src/lib.rs:10)\n").unwrap();
+    drop(f);
+    let j3 = run_json(&err_log);
+    assert!(
+        j3.contains("\"cache_status\":\"cold_scan\""),
+        "append after ERROR tail must rescan: {j3}"
+    );
+
+    // 2. UTF-8 BOM, UTF-16LE, UTF-16BE, and CR-only (`\r`) logs
+    let utf8_bom = scratch.path().join("bom.log");
+    fs::write(&utf8_bom, b"\xef\xbb\xbf2026-12-30T10:00:00Z ERROR bom error\n").unwrap();
+    let bom_out = scan_target_path(&utf8_bom, &ScanFilter::default()).unwrap();
+    assert_eq!(bom_out.state.level_counts[Severity::Error as usize], 1);
+
+    let text_u16 =
+        "2026-12-30T10:00:00Z INFO boot ok\r\n2026-12-30T10:00:01Z ERROR utf16 crash \u{1F525}\r\n";
+    for (name, be) in [("utf16le.log", false), ("utf16be.log", true)] {
+        let p = scratch.path().join(name);
+        let mut raw = if be { vec![0xfe, 0xff] } else { vec![0xff, 0xfe] };
+        for u in text_u16.encode_utf16() {
+            raw.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+        }
+        fs::write(&p, &raw).unwrap();
+        let res = scan_target_path(&p, &ScanFilter::default()).unwrap();
+        assert_eq!(res.state.total_events, 2, "{name} events");
+        assert_eq!(res.state.level_counts[Severity::Error as usize], 1, "{name} error");
+        assert_eq!(res.state.hazards.nul_count, 0, "{name} must have 0 false NUL hazards");
+    }
+
+    let cr_log = scratch.path().join("classic_mac.log");
+    fs::write(
+        &cr_log,
+        b"2026-12-30T10:00:00Z INFO step 1\r2026-12-30T10:00:01Z ERROR cr only boom\r",
+    )
+    .unwrap();
+    let cr_res = scan_target_path(&cr_log, &ScanFilter::default()).unwrap();
+    assert_eq!(cr_res.state.total_events, 2);
+    assert_eq!(cr_res.state.level_counts[Severity::Error as usize], 1);
+
+    // 3. `raw` generalized `<*>` template matching + `raw T1 -` on stdin + `around -C 1` + fast-skip
+    let gen_log = scratch.path().join("generalized.log");
+    let mut gen_body = String::new();
+    for gw in ["stripe", "adyen", "braintree", "paypal"] {
+        gen_body.push_str(&format!(
+            "2026-12-30T10:00:00Z ERROR payment gateway {gw} rejected invoice inv_101\n"
+        ));
+    }
+    for i in 0..1_200 {
+        gen_body.push_str(&format!("2026-12-30T10:01:00Z INFO background tick {i}\n"));
+    }
+    fs::write(&gen_log, &gen_body).unwrap();
+
+    let raw_file = std::process::Command::new(&zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1", "-n", "10"])
+        .arg(&gen_log)
+        .output()
+        .unwrap();
+    assert!(raw_file.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&raw_file.stdout).lines().count(),
+        4,
+        "generalized <*> template must match all 4 gateway lines"
+    );
+
+    let mut child = std::process::Command::new(&zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1", "-", "-n", "10"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(gen_body.as_bytes()).unwrap();
+    let raw_stdin = child.wait_with_output().unwrap();
+    assert!(raw_stdin.status.success());
+    assert_eq!(String::from_utf8_lossy(&raw_stdin.stdout).lines().count(), 4);
+
+    let sl = extract_around_slice(&gen_log, "L1000", 1, false).unwrap();
+    assert_eq!(sl.target_line, 1000);
+    assert_eq!(sl.entries.len(), 3, "-C 1 must return exactly 1 before + focus + 1 after");
+}
+
+#[test]
+fn round1_folder_cap_rotated_names_chronological_failure_osstring_and_telemetry() {
+    let scratch = TestScratchDir::new("r1-dir-tele");
+    let dir = scratch.path().join("logs");
+    fs::create_dir_all(&dir).unwrap();
+
+    // Chronological first_failure: `z_early.log.1` sorts AFTER `a_late.log`, but has EARLIER timestamp!
+    fs::write(dir.join("a_late.log"), "2026-12-30T10:05:00Z ERROR downstream failed later\n")
+        .unwrap();
+    fs::write(
+        dir.join("z_early.log.1"),
+        "2026-12-30T10:00:00Z INFO healthy\n2026-12-30T10:01:00Z ERROR root cause earlier\n",
+    )
+    .unwrap();
+    fs::write(dir.join("app.log-20261230"), "2026-12-30T10:02:00Z INFO rotated date\n").unwrap();
+    fs::write(dir.join("syslog.2"), "2026-12-30T10:03:00Z INFO syslog rotated\n").unwrap();
+    fs::write(dir.join("notes.txt"), "2026-12-30T10:04:00Z INFO txt log\n").unwrap();
+
+    let dir_out = scan_target_path(&dir, &ScanFilter::default()).unwrap();
+    assert_eq!(dir_out.state.total_events, 6);
+    let ff = dir_out.state.first_failure.as_ref().expect("first_failure");
+    assert_eq!(ff.source_file.as_deref(), Some("z_early.log.1"));
+    assert_eq!(ff.line_no, 2);
+    assert!(ff.summary.contains("root cause earlier"));
+
+    // >2,048 file cap enforcement & exact skipped_files count
+    let big_dir = scratch.path().join("many");
+    fs::create_dir_all(&big_dir).unwrap();
+    for i in 0..2_053u32 {
+        fs::write(big_dir.join(format!("f{i:04}.log")), b"INFO ok\n").unwrap();
+    }
+    let many_out =
+        scan_target_path(&big_dir, &ScanFilter { max_threads: 1, ..Default::default() }).unwrap();
+    assert_eq!(many_out.state.total_events, 2_048);
+    assert_eq!(many_out.state.skipped_files, 5);
+
+    // Non-UTF-8 Unix OsString CLI + filename scan
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let mut raw_name = b"nonutf8-".to_vec();
+        raw_name.push(0xff);
+        raw_name.extend_from_slice(b".log");
+        let bad_path = scratch.path().join(OsString::from_vec(raw_name));
+        fs::write(&bad_path, b"2026-12-30T10:00:00Z ERROR nonutf8 file ok\n").unwrap();
+        let parsed_cli = zenlog::cli::parse_args_os([bad_path.as_os_str().to_os_string()]).unwrap();
+        match parsed_cli.cmd {
+            zenlog::cli::CommandKind::Digest { targets } => {
+                assert_eq!(targets, vec![bad_path.clone()])
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+        let nu_out = scan_target_path(&bad_path, &ScanFilter::default()).unwrap();
+        assert_eq!(nu_out.state.level_counts[Severity::Error as usize], 1);
+    }
+
+    // Telemetry `.1` folding + invalid UTF-8 line + incomplete trailing line resilience + JSON schema_version
+    let v1_dir = scratch.path().join("tcache");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::write(
+        v1_dir.join("telemetry.jsonl.1"),
+        b"{\"ts\":1,\"mode\":\"digest\",\"bytes\":1000,\"events\":50,\"templates\":2,\"us\":2000,\"cache\":\"hit\"}\n",
+    )
+    .unwrap();
+    let mut cur_tele = Vec::new();
+    cur_tele.extend_from_slice(
+        b"{\"ts\":2,\"mode\":\"raw\",\"bytes\":2000,\"events\":10,\"templates\":1,\"us\":3000,\"cache\":\"append_hit\"}\n",
+    );
+    cur_tele.extend_from_slice(b"corrupt-\xff-line\n");
+    cur_tele.extend_from_slice(b"{\"ts\":3,\"mode\":\"incomplete_no_newline");
+    fs::write(v1_dir.join("telemetry.jsonl"), &cur_tele).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(v1_dir.join("telemetry.jsonl.1"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::set_permissions(v1_dir.join("telemetry.jsonl"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+
+    let zlog = std::path::PathBuf::from(env!("CARGO_BIN_EXE_zlog"));
+    let st_out = std::process::Command::new(&zlog)
+        .env("ZLOG_CACHE_DIR", &v1_dir)
+        .env("ZLOG_TELEMETRY", "TRUE")
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let sj = String::from_utf8(st_out.stdout).unwrap();
+    assert!(sj.contains("\"schema_version\":1") && sj.contains("\"tool\":\"zlog\""), "got: {sj}");
+    assert!(sj.contains("\"runs\":2") && sj.contains("\"cache_hits\":2"), "got: {sj}");
+    assert!(sj.contains("\"bytes_scanned\":3000") && sj.contains("\"total_ms\":5"), "got: {sj}");
+
+    // Live >2 MiB telemetry rotation prunes old `.1` and folds rotated + new runs
+    let rot_cache = scratch.path().join("rot-cache");
+    let rot_v1 = rot_cache.join("v1");
+    fs::create_dir_all(&rot_v1).unwrap();
+    fs::write(rot_v1.join("telemetry.jsonl.1"), b"{\"ts\":1,\"mode\":\"stale\",\"bytes\":999999,\"events\":1,\"templates\":1,\"us\":1000,\"cache\":\"hit\"}\n").unwrap();
+    let mut over_2m = vec![b' '; 2 * 1024 * 1024 + 64];
+    let rec1 = b"{\"ts\":10,\"mode\":\"digest\",\"bytes\":500,\"events\":5,\"templates\":1,\"us\":1000,\"cache\":\"hit\"}\n";
+    over_2m[..rec1.len()].copy_from_slice(rec1);
+    *over_2m.last_mut().unwrap() = b'\n';
+    fs::write(rot_v1.join("telemetry.jsonl"), &over_2m).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&rot_v1, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(rot_v1.join("telemetry.jsonl.1"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::set_permissions(rot_v1.join("telemetry.jsonl"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let tiny_log = scratch.path().join("tiny.log");
+    fs::write(&tiny_log, b"2026-12-30T10:00:00Z INFO hello\n").unwrap();
+    assert!(
+        std::process::Command::new(&zlog)
+            .env("ZLOG_CACHE_DIR", &rot_v1)
+            .env("ZLOG_TELEMETRY", "yes")
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg(&tiny_log)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let r_stats = std::process::Command::new(&zlog)
+        .env("ZLOG_CACHE_DIR", &rot_v1)
+        .env("ZLOG_TELEMETRY", "on")
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--stats", "--json"])
+        .output()
+        .unwrap();
+    let rj = String::from_utf8(r_stats.stdout).unwrap();
+    assert!(rj.contains("\"runs\":2"), "stale .1 must be pruned & 2 runs folded: {rj}");
+    assert!(!rj.contains("999999"), "stale .1 bytes must be gone: {rj}");
+}
+
+#[test]
+fn round2_raw_jsonl_cr_pgtz_prose_sev_seam_around_flags_and_telemetry_p95() {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use zenlog::cli::{CommandKind, parse_args_os};
+    use zenlog::simd::{days_from_civil, parse_bsd_syslog_ts_at, parse_leading_timestamp};
+    use zenlog::stream::{check_file_handoff, detect_line_delim};
+    use zenlog::sys::strip_verbatim_path;
+
+    let scratch = TestScratchDir::new("round2-regressions");
+    let zlog = PathBuf::from(env!("CARGO_BIN_EXE_zlog"));
+    let cache_dir = scratch.path().join("cache-v1");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. `zlog raw` on JSONL with escaped `owned_body` + error synthesis AND CR-only logs (skipping fake `zrg`)
+    let fake_bin_dir = scratch.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_zrg = fake_bin_dir.join("zrg");
+        // Fake `zrg` that prints line-1 raw JSON for JSONL, and would corrupt CR-only logs if invoked!
+        fs::write(
+            &fake_zrg,
+            b"#!/bin/sh\nfile=\"\"; for a in \"$@\"; do file=\"$a\"; done\nawk '{print NR \":\" $0}' \"$file\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zrg, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = {
+        let mut p = std::ffi::OsString::from(&fake_bin_dir);
+        if let Some(orig) = std::env::var_os("PATH") {
+            p.push(if cfg!(windows) { ";" } else { ":" });
+            p.push(orig);
+        }
+        p
+    };
+
+    let jsonl_path = scratch.path().join("escaped.jsonl");
+    fs::write(
+        &jsonl_path,
+        b"{\"ts\":\"2026-12-30T14:22:01+00\",\"level\":\"ERROR\",\"msg\":\"db query \\\"users\\\" failed\",\"error\":\"conn reset\"}\n\
+          {\"ts\":\"2026-12-30T14:22:02+00\",\"level\":\"INFO\",\"msg\":\"heartbeat ok\"}\n",
+    )
+    .unwrap();
+    let raw_j = Command::new(&zlog)
+        .env("PATH", &path_env)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_TELEMETRY", "1")
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1", "-n1"])
+        .arg(&jsonl_path)
+        .output()
+        .unwrap();
+    assert!(raw_j.status.success(), "stderr: {}", String::from_utf8_lossy(&raw_j.stderr));
+    let raw_js = String::from_utf8(raw_j.stdout).unwrap();
+    assert_eq!(
+        raw_js.lines().count(),
+        1,
+        "must emit exactly 1 line (never double-print): {raw_js}"
+    );
+    assert!(raw_js.starts_with("1:"), "got: {raw_js}");
+
+    let cr_log = scratch.path().join("classic_mac.log");
+    fs::write(
+        &cr_log,
+        b"2026-12-30T14:00:00Z INFO alpha boot\r2026-12-30T14:00:01Z ERROR disk fault on sda1\r2026-12-30T14:00:02Z INFO beta done\r",
+    )
+    .unwrap();
+    let raw_cr = Command::new(&zlog)
+        .env("PATH", &path_env)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&cr_log)
+        .output()
+        .unwrap();
+    assert!(raw_cr.status.success());
+    let raw_crs = String::from_utf8(raw_cr.stdout).unwrap();
+    assert_eq!(raw_crs.trim(), "2:disk fault on sda1", "CR-only must skip zrg & match line 2");
+
+    // 2. PostgreSQL 2-digit tz offsets (`+00`, `-05`) + Dec 31 -> Jan 1 year rollover
+    let (pg_utc, c1) = parse_leading_timestamp(b"2026-12-30 14:22:01+00 LOG: ready").unwrap();
+    let (pg_est, c2) = parse_leading_timestamp(b"2026-12-30 09:22:01-05 LOG: ready").unwrap();
+    assert_eq!((c1, c2), (22, 22));
+    assert_eq!(pg_utc, pg_est, "+00 at 14:22 must equal -05 at 09:22");
+    assert_eq!(parse_leading_timestamp(b"2026-12-30 14:22:01+00abc").unwrap().1, 19);
+    assert!(zenlog::simd::parse_time_spec_ms("2026-12-30T14:22:01+00abc", 0).is_none());
+
+    let dec31_2359 =
+        days_from_civil(2026, 12, 31).unwrap() * 86_400_000 + 23 * 3_600_000 + 59 * 60_000;
+    let jan1_0001 = days_from_civil(2027, 1, 1).unwrap() * 86_400_000 + 60_000;
+    let (rolled, _) =
+        parse_bsd_syslog_ts_at(b"Jan  1 00:01:00 host app: ny", dec31_2359, 0).unwrap();
+    assert_eq!(rolled, jan1_0001, "Dec 31 23:59 -> Jan 1 00:01 must roll forward to cur_year + 1");
+
+    // 3. Bare prose severities (`Failed to connect`, `Panic in pod`, `Notice that`, `DEBUG5`)
+    let p_fail = parse_line(b"2026-12-30T10:00:00Z Failed to connect to upstream db");
+    assert_eq!(p_fail.severity, Severity::Error);
+    assert_eq!(p_fail.body, b"Failed to connect to upstream db");
+
+    let p_panic = parse_line(b"2026-12-30T10:00:00Z Panic in pod autoscaler");
+    assert_eq!(p_panic.severity, Severity::Fatal);
+    assert_eq!(p_panic.body, b"Panic in pod autoscaler");
+
+    let p_fcolon = parse_line(b"2026-12-30T10:00:00Z FAILED: disk quota exceeded");
+    assert_eq!(p_fcolon.severity, Severity::Error);
+    assert_eq!(p_fcolon.body, b"disk quota exceeded");
+
+    let p_notice_prose = parse_line(b"2026-12-30T10:00:00Z Notice that worker 3 restarted");
+    assert_eq!(p_notice_prose.severity, Severity::Unknown);
+    assert_eq!(p_notice_prose.body, b"Notice that worker 3 restarted");
+
+    let p_dbg5 = parse_line(b"2026-12-30T10:00:00Z DEBUG5: planner cost=1.2");
+    assert_eq!(p_dbg5.severity, Severity::Debug);
+    assert_eq!(p_dbg5.body, b"planner cost=1.2");
+
+    // 4. `detect_line_delim` trailing `\r` at 64 KiB seam + `strip_verbatim_path` Volume GUID + Mach-O/PE handoff
+    let mut seam_chunk = vec![b'a'; 65_535];
+    seam_chunk.push(b'\r');
+    assert_eq!(detect_line_delim(&seam_chunk, false), b'\n');
+    assert_eq!(detect_line_delim(&seam_chunk, true), b'\r');
+
+    assert_eq!(
+        strip_verbatim_path(PathBuf::from(
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\app.log"
+        )),
+        PathBuf::from(r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\app.log")
+    );
+    assert_eq!(
+        strip_verbatim_path(PathBuf::from(r"\\?\C:\logs\a.log")),
+        PathBuf::from(r"C:\logs\a.log")
+    );
+    assert_eq!(
+        strip_verbatim_path(PathBuf::from(r"\\?\UNC\srv\share\a.log")),
+        PathBuf::from(r"\\srv\share\a.log")
+    );
+    assert!(
+        check_file_handoff(Path::new("bin"), b"\xcf\xfa\xed\xfe\x07\x00\x00\x01", b"").is_some()
+    );
+    let mut pe = vec![0u8; 256];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&128u32.to_le_bytes());
+    pe[128..132].copy_from_slice(b"PE\0\0");
+    assert!(check_file_handoff(Path::new("app.bin"), &pe, b"").is_some());
+
+    // 5. `around` with 60-line stacktrace before-context (`-C2`) + `stdin` (`"-"`) `T1` lookup
+    let deep_st = scratch.path().join("deep_stack.log");
+    let mut buf = Vec::new();
+    for i in 1..=600 {
+        writeln!(buf, "2026-12-30T10:00:00Z INFO filler event {i}").unwrap();
+    }
+    writeln!(buf, "2026-12-30T10:05:00Z ERROR multi-frame crash 1").unwrap();
+    for f in 1..=60 {
+        writeln!(buf, "  at pkg.mod.frame_{f}(mod.rs:{f})").unwrap();
+    }
+    writeln!(buf, "2026-12-30T10:05:01Z ERROR multi-frame crash 2").unwrap();
+    for f in 1..=60 {
+        writeln!(buf, "  at pkg.mod.frame2_{f}(mod.rs:{f})").unwrap();
+    }
+    let focus_line = 600 + 61 + 61 + 1;
+    writeln!(buf, "2026-12-30T10:05:02Z FATAL target anchor hit").unwrap();
+    fs::write(&deep_st, &buf).unwrap();
+
+    let slice = extract_around_slice(&deep_st, &format!("L{focus_line}"), 2, false).unwrap();
+    assert_eq!(slice.target_line, focus_line as u64);
+    assert!(
+        slice.entries.iter().any(|e| matches!(e, zenlog::around_diff::AroundEntry::Event { body, .. } if body.contains("multi-frame crash 1"))),
+        "60-line stacktrace 2 events before focus must not be skipped: {:?}",
+        slice.entries
+    );
+
+    let mut child = Command::new(&zlog)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["around", "-C2", "T1", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"2026-12-30T10:00:00Z INFO boot\n2026-12-30T10:00:01Z FATAL kernel oops\n")
+        .unwrap();
+    let st_around = child.wait_with_output().unwrap();
+    assert!(st_around.status.success());
+    assert!(String::from_utf8_lossy(&st_around.stdout).contains("kernel oops"));
+
+    // 6. Attached short flags (`-n5`, `-C2`, `-b20`, `-j4`, `-lwarn`, `-gfoo`) & extra positional rejection
+    let pa = |a: &[&str]| parse_args_os(a.iter().map(std::ffi::OsString::from));
+    let opts = pa(&["-b20", "-j2", "-lwarn", "-gtimeout", "a.log"]).unwrap();
+    assert_eq!((opts.budget, opts.threads, opts.min_level), (20, 2, Some(Severity::Warn)));
+    assert_eq!(opts.grep.as_deref(), Some("timeout"));
+    match pa(&["raw", "-n5", "T1", "a.log"]).unwrap().cmd {
+        CommandKind::Raw { limit, .. } => assert_eq!(limit, 5),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match pa(&["around", "-C2", "L10", "a.log"]).unwrap().cmd {
+        CommandKind::Around { context, .. } => assert_eq!(context, 2),
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(pa(&["around", "L10", "a.log", "extra.log"]).is_err());
+    assert!(pa(&["raw", "T1", "a.log", "extra.log"]).is_err());
+
+    // 7. Telemetry `p50_ms` / `p95_ms` nearest-rank percentiles + `raw` end-to-end latency
+    let p_dir = scratch.path().join("pct-cache");
+    fs::create_dir_all(&p_dir).unwrap();
+    let mut p_lines = String::new();
+    for i in 1..=20u64 {
+        // 100us .. 2000us -> p50 (idx 9) = 1000us = 1ms, p95 (idx 18) = 1900us = 1.90ms
+        p_lines.push_str(&format!(
+            "{{\"ts\":{i},\"mode\":\"raw\",\"bytes\":100,\"events\":1,\"templates\":1,\"us\":{},\"cache\":\"hit\"}}\n",
+            i * 100
+        ));
+    }
+    fs::write(p_dir.join("telemetry.jsonl"), p_lines.as_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&p_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(p_dir.join("telemetry.jsonl"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let pct_out = Command::new(&zlog)
+        .env("ZLOG_CACHE_DIR", &p_dir)
+        .env("ZLOG_TELEMETRY", "1")
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(pct_out.status.success());
+    let pj = String::from_utf8(pct_out.stdout).unwrap();
+    assert!(pj.contains("\"p50_ms\":1") && pj.contains("\"p95_ms\":1.90"), "got: {pj}");
+    assert!(pj.contains("\"total_ms\":21"), "got: {pj}");
+}
+
+#[test]
+fn round3_cli_utf8_ddash_raw_dir_filter_ansi_ckpt_zstd_guard_handoff_and_unc() {
+    use std::{io::Read as _, process::Command};
+    use zenlog::cli::{CommandKind, parse_args_os};
+
+    let scratch = TestScratchDir::new("round3");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Non-ASCII short flags (`zlog -é`, `zlog -€`) must exit 2 cleanly without UTF-8 slicing panic
+    for bad_flag in ["-é", "-€", "-b€"] {
+        let out =
+            Command::new(zlog).env("ZLOG_NO_AUTO_UPDATE", "1").arg(bad_flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "flag {bad_flag} failed: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked"), "unexpected panic on {bad_flag}: {err}");
+    }
+
+    // 2. Subcommand before `--` (`around -- L1 -weird.log`, `raw -- T1 -weird.log`, `diff -- -a -b`)
+    //    vs `--` before `around` (`zlog -- around` -> Digest)
+    let pa = |a: &[&str]| parse_args_os(a.iter().map(std::ffi::OsString::from));
+    assert!(matches!(
+        pa(&["around", "--", "L1", "-weird.log"]).unwrap().cmd,
+        CommandKind::Around { ref anchor, ref target, .. }
+            if anchor == "L1" && target == Path::new("-weird.log")
+    ));
+    assert!(matches!(
+        pa(&["raw", "--", "T1", "-weird.log"]).unwrap().cmd,
+        CommandKind::Raw { ref template_id, ref target, .. }
+            if template_id == "T1" && target == Path::new("-weird.log")
+    ));
+    assert!(matches!(
+        pa(&["diff", "--", "-old.log", "-new.log"]).unwrap().cmd,
+        CommandKind::Diff { ref good, ref bad }
+            if good == Path::new("-old.log") && bad == Path::new("-new.log")
+    ));
+    assert!(matches!(
+        pa(&["--", "around"]).unwrap().cmd,
+        CommandKind::Digest { ref targets } if targets == &[Path::new("around")]
+    ));
+
+    let weird_dir = scratch.path().join("weird-cwd");
+    fs::create_dir_all(&weird_dir).unwrap();
+    fs::write(
+        weird_dir.join("-weird.log"),
+        b"2026-12-30T10:00:00Z ERROR weird dash filename boom\n2026-12-30T10:00:01Z INFO ok\n",
+    )
+    .unwrap();
+    let ar_ddash = Command::new(zlog)
+        .current_dir(&weird_dir)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["around", "--", "L1", "-weird.log"])
+        .output()
+        .unwrap();
+    assert!(ar_ddash.status.success(), "stderr: {}", String::from_utf8_lossy(&ar_ddash.stderr));
+    assert!(String::from_utf8_lossy(&ar_ddash.stdout).contains("weird dash filename boom"));
+
+    // 3. `zlog raw <id> <DIR>` + `zlog raw --grep` / `--since` filtering
+    let dir_logs = scratch.path().join("svc-logs");
+    fs::create_dir_all(&dir_logs).unwrap();
+    fs::write(
+        dir_logs.join("01-boot.log"),
+        b"2026-12-30T10:00:00Z INFO boot ok\n2026-12-30T10:00:01Z INFO ready\n",
+    )
+    .unwrap();
+    let shard2 = dir_logs.join("02-api.log");
+    fs::write(
+        &shard2,
+        b"2026-12-30T10:01:00Z ERROR auth failed user=11\n\
+          2026-12-30T10:02:00Z ERROR auth failed user=42\n\
+          2026-12-30T10:03:00Z ERROR auth failed user=99\n",
+    )
+    .unwrap();
+
+    let raw_dir_all = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1", dir_logs.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(raw_dir_all.status.success());
+    let rda = String::from_utf8_lossy(&raw_dir_all.stdout);
+    assert!(
+        rda.contains("02-api.log:3:")
+            && rda.contains("02-api.log:4:")
+            && rda.contains("02-api.log:5:"),
+        "expected cumulative dir lines, got: {rda}"
+    );
+
+    let raw_dir_grep = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "--grep", "user=42", "T1", dir_logs.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(raw_dir_grep.status.success());
+    let rdg = String::from_utf8_lossy(&raw_dir_grep.stdout);
+    assert_eq!(rdg.lines().count(), 1, "expected 1 grep match, got: {rdg}");
+    assert!(rdg.contains("02-api.log:4:") && rdg.contains("user=42"), "got: {rdg}");
+
+    let raw_since = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "--since", "2026-12-30T10:02:30Z", "T1", shard2.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(raw_since.status.success());
+    let rs_out = String::from_utf8_lossy(&raw_since.stdout);
+    assert_eq!(rs_out.lines().count(), 1, "expected 1 --since match, got: {rs_out}");
+    assert!(rs_out.contains("3:") && rs_out.contains("user=99"), "got: {rs_out}");
+
+    // 4. >32 KiB JSONL line with `--grep` needle past byte 32,768 + UTF-8 non-ANSI chunk fast path
+    let mut big_jsonl = Vec::with_capacity(42_000);
+    big_jsonl.extend_from_slice(b"{\"ts\":\"2026-12-30T10:00:00Z\",\"level\":\"error\",\"pad\":\"");
+    big_jsonl.resize(big_jsonl.len() + 36_000, b'x');
+    big_jsonl.extend_from_slice("\",\"msg\":\"LATE_NEEDLE_42 — 12µs\"}\n".as_bytes());
+    let (big_st, _) = scan_reader_streaming(
+        &mut std::io::Cursor::new(&big_jsonl),
+        0,
+        &ScanFilter { grep_sub: Some("LATE_NEEDLE_42".into()), ..Default::default() },
+    );
+    assert_eq!(big_st.total_events, 1, ">32 KiB JSONL late msg must match --grep");
+
+    // 5. ANSI-colored trailing ERROR / panic: sets `append_safe = false` in ZLOGIDX1 checkpoint
+    let ansi_ckpt_log = scratch.path().join("ansi_tail.log");
+    let mut ckpt_bytes = Vec::with_capacity(72 * 1024);
+    while ckpt_bytes.len() < 68 * 1024 {
+        ckpt_bytes.extend_from_slice(b"2026-12-30T10:00:00Z INFO steady heartbeat latency=4ms\n");
+    }
+    ckpt_bytes.extend_from_slice(
+        b"\x1b[31m2026-12-30T10:00:59Z ERROR panic: colored tail crash\x1b[0m\n",
+    );
+    fs::write(&ansi_ckpt_log, &ckpt_bytes).unwrap();
+    unsafe {
+        std::env::set_var("ZLOG_CACHE_DIR", &cache_dir);
+    }
+    let cached_flt = ScanFilter { use_cache: true, ..Default::default() };
+    let c1 = scan_target_path(&ansi_ckpt_log, &cached_flt).unwrap();
+    assert_eq!(c1.cache_status, "cold_scan");
+    let c2 = scan_target_path(&ansi_ckpt_log, &cached_flt).unwrap();
+    assert_eq!(c2.cache_status, "hit", "exact-size repeat on failed log must still hit cache");
+    let mut grown = ckpt_bytes;
+    grown.extend_from_slice(
+        b"  at worker::run (src/worker.rs:77)\n2026-12-30T10:01:00Z INFO recovered\n",
+    );
+    fs::write(&ansi_ckpt_log, &grown).unwrap();
+    let c3 = scan_target_path(&ansi_ckpt_log, &cached_flt).unwrap();
+    assert_eq!(
+        c3.cache_status, "cold_scan",
+        "ANSI-colored trailing panic/ERROR must set append_safe=false and force cold_scan on append"
+    );
+    assert!(
+        c3.state
+            .first_failure
+            .as_ref()
+            .and_then(|f| f.full_text.as_deref())
+            .is_some_and(|ft| ft.contains("src/worker.rs:77"))
+    );
+
+    // 6. <= 64 MiB ZSTD frame window guard (both Window_Descriptor and Single_Segment_Flag FCS)
+    let mut bad_zst_win = zenlog::stream::MultiZstdReader::new(std::io::Cursor::new([
+        0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0xd8, 0x00, 0x00,
+    ]));
+    let mut sink = [0u8; 64];
+    let e_win = bad_zst_win.read(&mut sink).unwrap_err();
+    assert_eq!(e_win.kind(), std::io::ErrorKind::InvalidData);
+    assert!(e_win.to_string().contains("64 MiB"), "got: {e_win}");
+
+    let mut bad_zst_fcs = zenlog::stream::MultiZstdReader::new(std::io::Cursor::new([
+        0x28u8, 0xb5, 0x2f, 0xfd, 0xa0, 0x00, 0x00, 0x00, 0x08, 0x00,
+    ]));
+    let e_fcs = bad_zst_fcs.read(&mut sink).unwrap_err();
+    assert_eq!(e_fcs.kind(), std::io::ErrorKind::InvalidData);
+    assert!(e_fcs.to_string().contains("64 MiB"), "got: {e_fcs}");
+
+    // 7. `--verify <FILE>` and `--bench <FILE>` exit with code 3 on dataset/binary handoff (never `{e:?}`)
+    let pq = scratch.path().join("table.parquet");
+    fs::write(&pq, b"PAR1\x00\x00\x00\x00PAR1").unwrap();
+    let elf = scratch.path().join("prog.bin");
+    fs::write(&elf, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+    for (flag, file) in [("--verify", &pq), ("--bench", &pq), ("--verify", &elf), ("--bench", &elf)]
+    {
+        let ho = Command::new(zlog)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args([flag, file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(ho.status.code(), Some(3), "{flag} {} -> {ho:?}", file.display());
+        let comb = format!(
+            "{}{}",
+            String::from_utf8_lossy(&ho.stdout),
+            String::from_utf8_lossy(&ho.stderr)
+        );
+        assert!(
+            !comb.contains("SuggestZpeek") && !comb.contains("RefuseBinary"),
+            "leaked Debug format: {comb}"
+        );
+    }
+
+    // 8. Windows `\\?\UNC\server\share` umbrella guard vs Unix `//dir/sub` non-umbrella path + telemetry validation
+    assert!(zenlog::sys::is_system_umbrella_str(r"\\?\UNC\server\share"));
+    assert!(zenlog::sys::is_system_umbrella_str(r"\\?\UNC\server\share\"));
+    assert!(!zenlog::sys::is_system_umbrella_str(r"\\?\UNC\server\share\logs"));
+    #[cfg(not(windows))]
+    {
+        assert!(!zenlog::sys::is_system_umbrella_str("//opt/logs"));
+        assert!(zenlog::sys::is_system_umbrella_str("//home"));
+        assert!(zenlog::sys::check_umbrella_dir(Path::new("//dir/sub"), None).is_ok());
+    }
+
+    let bad_tel = scratch.path().join("bad-tel");
+    fs::create_dir_all(&bad_tel).unwrap();
+    fs::write(
+        bad_tel.join("telemetry.jsonl"),
+        b"{\"ts\":1,\"mode\":\"digest\",\"bytes\":10,\"events\":1,\"templates\":1,\"us\":50,\"cache\":\"hit\"}\n\
+          {\"ts\":2,\"mode\":\"bad\\u001b\",\"bytes\":999,\"events\":9,\"templates\":9,\"us\":50,\"cache\":\"hit\"}\n\
+          {\"ts\":3,\"mode\":\"digest\",\"bytes\":999,\"events\":9,\"templates\":9,\"us\":50,\"cache\":\"hit!bad\"}\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad_tel, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(bad_tel.join("telemetry.jsonl"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let st_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &bad_tel)
+        .env("ZLOG_TELEMETRY", "1")
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let sj = String::from_utf8(st_out.stdout).unwrap();
+    assert!(sj.contains("\"runs\":1") && sj.contains("\"bytes_scanned\":10"), "got: {sj}");
+
+    // 9. `self_update`: HTTP failure from present `curl` must NOT blame BusyBox `wget`,
+    //    while missing `curl` (`NotFound`) + BusyBox `wget` MUST emit the `--https-only` error.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bin = scratch.path().join("fake-bin");
+        let upd_install = scratch.path().join("upd-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        fs::create_dir_all(&upd_install).unwrap();
+        let test_zlog = upd_install.join("zlog");
+        fs::copy(zlog, &test_zlog).unwrap();
+        let fake_curl = fake_bin.join("curl");
+        fs::write(&fake_curl, b"#!/bin/sh\nexit 22\n").unwrap();
+        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_wget = fake_bin.join("wget");
+        fs::write(&fake_wget, b"#!/bin/sh\necho 'BusyBox wget'\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_wget, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err_with_curl = Command::new(&test_zlog)
+            .env("PATH", &fake_bin)
+            .env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0")
+            .env("ZLOG_UPDATE_BASE_URL", "https://127.0.0.1:1")
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("--update")
+            .output()
+            .unwrap();
+        assert!(!err_with_curl.status.success());
+        let ec_s = String::from_utf8_lossy(&err_with_curl.stderr);
+        assert!(
+            ec_s.contains("download failed") && !ec_s.contains("--https-only"),
+            "present curl HTTP failure must not blame BusyBox wget: {ec_s}"
+        );
+
+        fs::remove_file(&fake_curl).unwrap();
+        let err_no_curl = Command::new(&test_zlog)
+            .env("PATH", &fake_bin)
+            .env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0")
+            .env("ZLOG_UPDATE_BASE_URL", "https://127.0.0.1:1")
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("--update")
+            .output()
+            .unwrap();
+        assert!(!err_no_curl.status.success());
+        let enc_s = String::from_utf8_lossy(&err_no_curl.stderr);
+        assert!(enc_s.contains("--https-only"), "missing curl + BusyBox wget must warn: {enc_s}");
+    }
+}
+
+#[test]
+fn round4_recursion_zrg_unterminated_dir_and_cli_polish() {
+    use std::process::Command;
+    let scratch = TestScratchDir::new("round4");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. 200,000-space timestamp line + 13,100-deep `"1000000000 stdout F "` CRI line
+    //    + deep nested Docker JSON `"log"` wrapper on an explicit 512 KiB worker stack!
+    let mut space_ts = b"2026-12-30T10:00:00".to_vec();
+    space_ts.extend(std::iter::repeat_n(b' ', 200_000));
+    space_ts.extend_from_slice(b"ERROR space_ts_boom");
+
+    let mut deep_cri = Vec::with_capacity(13_100 * 20 + 32);
+    for _ in 0..13_100 {
+        deep_cri.extend_from_slice(b"1000000000 stdout F ");
+    }
+    deep_cri.extend_from_slice(b"ERROR deep_cri_boom");
+
+    let mut deep_docker = String::from("ERROR inner_docker_boom\\n");
+    for _ in 0..16 {
+        let escaped = deep_docker.replace('\\', "\\\\").replace('"', "\\\"");
+        deep_docker = format!("{{\"log\":\"{escaped}\",\"stream\":\"stderr\"}}");
+    }
+
+    let mut cri_4 = Vec::new();
+    for _ in 0..4 {
+        cri_4.extend_from_slice(b"1000000000 stdout F ");
+    }
+    cri_4.extend_from_slice(b"ERROR cri_depth4_boom");
+
+    let (space_clone, cri4_clone, cri_clone, docker_clone) =
+        (space_ts.clone(), cri_4, deep_cri.clone(), deep_docker.into_bytes());
+    std::thread::Builder::new()
+        .name("tiny-512k".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let p1 = zenlog::simd::parse_line(&space_clone);
+            assert_eq!(p1.severity, zenlog::simd::Severity::Error);
+            assert!(p1.ts_ms.is_some());
+            let p_cri4 = zenlog::simd::parse_line(&cri4_clone);
+            assert_eq!(p_cri4.severity, zenlog::simd::Severity::Error);
+            let p2 = zenlog::simd::parse_line(&cri_clone);
+            assert!(p2.ts_ms.is_some());
+            assert!(p2.body.starts_with(b"stdout F "));
+            let p3 = zenlog::simd::parse_line(&docker_clone);
+            assert!(p3.body.len() <= docker_clone.len());
+        })
+        .unwrap()
+        .join()
+        .expect("512 KiB worker stack must never overflow on 200k spaces or 13.1k CRI wrappers");
+
+    // Also verify parallel multi-megabyte file scan + `--verify=<FILE>` inline `=` on those lines!
+    let deep_file = scratch.path().join("deep_512k.log");
+    let mut fbuf = Vec::with_capacity(2_400_000);
+    fbuf.extend_from_slice(&space_ts);
+    fbuf.push(b'\n');
+    fbuf.extend_from_slice(&deep_cri);
+    fbuf.push(b'\n');
+    while fbuf.len() < 2_200_000 {
+        fbuf.extend_from_slice(b"2026-12-30T10:00:01Z INFO filler steady heartbeat ok=1\n");
+    }
+    fs::write(&deep_file, &fbuf).unwrap();
+
+    let v_eq = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg(format!("--verify={}", deep_file.display()))
+        .output()
+        .unwrap();
+    assert!(v_eq.status.success(), "stderr={}", String::from_utf8_lossy(&v_eq.stderr));
+
+    // 2. `zlog raw` recall parity: multi-space aligned logs, `\u003e` JSONL escapes, UTF-8 BOM,
+    //    continuation skipping, `zrg` fast path + partial-hit fallback, and `T300` (>256) resolution!
+    let ms_file = scratch.path().join("multispace.log");
+    fs::write(
+        &ms_file,
+        b"\xef\xbb\xbf2026-12-30T10:00:00Z ERROR    gateway_alpha   upstream_timeout   req=101\n\
+          2026-12-30T10:00:00Z INFO trace_holder\n  detail: upstream_timeout context\n\
+          2026-12-30T10:00:01Z ERROR   gateway_alpha     upstream_timeout   req=102\n\
+          2026-12-30T10:00:02Z ERROR     gateway_alpha  upstream_timeout   req=103\n",
+    )
+    .unwrap();
+    let raw_ms = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&ms_file)
+        .output()
+        .unwrap();
+    assert!(raw_ms.status.success(), "stderr={}", String::from_utf8_lossy(&raw_ms.stderr));
+    let raw_ms_s = String::from_utf8(raw_ms.stdout).unwrap();
+    assert!(!raw_ms_s.contains('\u{feff}'), "UTF-8 BOM must be stripped on line 1: {raw_ms_s}");
+    assert!(
+        raw_ms_s.contains("1:")
+            && raw_ms_s.contains("4:")
+            && raw_ms_s.contains("5:")
+            && !raw_ms_s.contains("\n3:")
+            && !raw_ms_s.starts_with("3:"),
+        "multi-space + BOM + continuation skip must match lines 1, 4, 5 cleanly: {raw_ms_s}"
+    );
+
+    let json_esc = scratch.path().join("escaped.jsonl");
+    fs::write(
+        &json_esc,
+        b"{\"ts\":\"2026-12-30T10:00:00Z\",\"level\":\"error\",\"msg\":\"queue_depth \\u003e limit_threshold item=1\"}\n\
+          {\"ts\":\"2026-12-30T10:00:01Z\",\"level\":\"error\",\"msg\":\"queue_depth \\u003e limit_threshold item=2\"}\n",
+    )
+    .unwrap();
+    let raw_je = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&json_esc)
+        .output()
+        .unwrap();
+    assert!(raw_je.status.success());
+    let raw_je_s = String::from_utf8(raw_je.stdout).unwrap();
+    assert!(
+        raw_je_s.contains("1:") && raw_je_s.contains("2:"),
+        "\\u003e escaped JSONL must have 100% recall parity: {raw_je_s}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub_bin = scratch.path().join("stub-zrg-bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        let fake_zrg = stub_bin.join("zrg");
+
+        // (a) Full `zrg -n -F` fast-path hit with BOM on line 1 + continuation on line 3:
+        fs::write(
+            &fake_zrg,
+            b"#!/bin/sh\n\
+              printf '1:\\357\\273\\2772026-12-30T10:00:00Z ERROR    gateway_alpha   upstream_timeout   req=101\\n'\n\
+              printf '3:  detail: upstream_timeout context\\n'\n\
+              printf '4:2026-12-30T10:00:01Z ERROR   gateway_alpha     upstream_timeout   req=102\\n'\n\
+              printf '5:2026-12-30T10:00:02Z ERROR     gateway_alpha  upstream_timeout   req=103\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zrg, fs::Permissions::from_mode(0o755)).unwrap();
+        let raw_fast = Command::new(zlog)
+            .env("PATH", &stub_bin)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["raw", "T1"])
+            .arg(&ms_file)
+            .output()
+            .unwrap();
+        assert!(raw_fast.status.success());
+        let raw_fast_s = String::from_utf8(raw_fast.stdout).unwrap();
+        assert!(
+            !raw_fast_s.contains('\u{feff}')
+                && raw_fast_s.starts_with("1:gateway_alpha   upstream_timeout   req=101\n")
+                && !raw_fast_s.contains("\n3:")
+                && raw_fast_s.contains("\n4:gateway_alpha     upstream_timeout   req=102\n")
+                && raw_fast_s.contains("\n5:gateway_alpha  upstream_timeout   req=103\n"),
+            "zrg fast path must strip BOM on L1 and skip continuation L3: {raw_fast_s}"
+        );
+
+        // (b) Stub `zrg` returning only 1 hit when cluster count is 3 -> must fall back to streaming for 100% recall!
+        fs::write(
+            &fake_zrg,
+            b"#!/bin/sh\nprintf '1:\\357\\273\\2772026-12-30T10:00:00Z ERROR    gateway_alpha   upstream_timeout   req=101\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zrg, fs::Permissions::from_mode(0o755)).unwrap();
+        let raw_fb = Command::new(zlog)
+            .env("PATH", &stub_bin)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["raw", "T1"])
+            .arg(&ms_file)
+            .output()
+            .unwrap();
+        assert!(raw_fb.status.success());
+        let raw_fb_s = String::from_utf8(raw_fb.stdout).unwrap();
+        assert_eq!(
+            raw_fast_s, raw_fb_s,
+            "zrg fast path and streaming fallback must match byte-for-byte"
+        );
+    }
+
+    // High-budget template `T300` (> 256) in `raw` and `around`:
+    let many_tpl = scratch.path().join("many_tpl.log");
+    let mut mbuf = String::new();
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango",
+    ];
+    for idx in 0..320usize {
+        let w1 = words[idx % words.len()];
+        let w2 = words[(idx / words.len()) % words.len()];
+        let _ = std::fmt::Write::write_fmt(
+            &mut mbuf,
+            format_args!("2026-12-30T10:00:00Z ERROR unique_{w1}_{w2}_kind step_{w1}_{w2}\n"),
+        );
+    }
+    fs::write(&many_tpl, mbuf.as_bytes()).unwrap();
+    let raw_t300 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T300"])
+        .arg(&many_tpl)
+        .output()
+        .unwrap();
+    assert!(raw_t300.status.success(), "T300 raw must succeed: {:?}", raw_t300);
+    let ar_t300 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["around", "T300", "-C", "1"])
+        .arg(&many_tpl)
+        .output()
+        .unwrap();
+    assert!(ar_t300.status.success(), "T300 around must succeed: {:?}", ar_t300);
+
+    // 3. Directory `L<n>` alignment after an unterminated file with blank lines + `zlog --verify <DIR>`:
+    let dir_unterm = scratch.path().join("dir_unterm");
+    fs::create_dir_all(&dir_unterm).unwrap();
+    // 4 physical lines in 01_a.log: L1 alpha, L2 blank, L3 blank, L4 omega (NO trailing '\n'!)
+    fs::write(
+        dir_unterm.join("01_a.log"),
+        b"2026-12-30T10:00:00Z INFO alpha_boot\n\n\n2026-12-30T10:00:01Z INFO omega_tail",
+    )
+    .unwrap();
+    // First line of 02_b.log MUST be physical line L5 across digest, around, and raw!
+    fs::write(
+        dir_unterm.join("02_b.log"),
+        b"2026-12-30T10:00:02Z ERROR fatal_after_unterminated code=500\n",
+    )
+    .unwrap();
+
+    let dig_dir = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--no-color")
+        .arg(&dir_unterm)
+        .output()
+        .unwrap();
+    assert!(dig_dir.status.success());
+    let dig_dir_s = String::from_utf8(dig_dir.stdout).unwrap();
+    assert!(dig_dir_s.contains("L5"), "digest must place 02_b.log line 1 at L5: {dig_dir_s}");
+
+    let ar_dir = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["around", "T1", "--no-color"])
+        .arg(&dir_unterm)
+        .output()
+        .unwrap();
+    assert!(ar_dir.status.success());
+    let ar_dir_s = String::from_utf8(ar_dir.stdout).unwrap();
+    assert!(
+        ar_dir_s.contains(">> L5") || ar_dir_s.contains("L5 "),
+        "around T1 must anchor at L5: {ar_dir_s}"
+    );
+
+    let raw_dir = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1", "--no-color"])
+        .arg(&dir_unterm)
+        .output()
+        .unwrap();
+    assert!(raw_dir.status.success());
+    let raw_dir_s = String::from_utf8(raw_dir.stdout).unwrap();
+    assert!(raw_dir_s.starts_with("02_b.log:5:"), "raw T1 must report line 5: {raw_dir_s}");
+
+    // Warm-cache run on `dir_unterm` must preserve `has_unterminated_tail` in ZLOGIDX1 v7!
+    let dig_dir_warm = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--no-color")
+        .arg(&dir_unterm)
+        .output()
+        .unwrap();
+    assert!(dig_dir_warm.status.success());
+    assert!(String::from_utf8(dig_dir_warm.stdout).unwrap().contains("L5"));
+
+    // 4. `zlog --verify <DIR>` succeeds and `zlog --verify -` fails cleanly:
+    let ver_dir = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--verify")
+        .arg(&dir_unterm)
+        .output()
+        .unwrap();
+    assert!(ver_dir.status.success(), "stderr={}", String::from_utf8_lossy(&ver_dir.stderr));
+    assert!(String::from_utf8_lossy(&ver_dir.stdout).contains("OK"));
+
+    let ver_stdin = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--verify", "-"])
+        .output()
+        .unwrap();
+    assert!(!ver_stdin.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver_stdin.stderr).contains("not stdin"),
+        "stderr={}",
+        String::from_utf8_lossy(&ver_stdin.stderr)
+    );
+
+    // 5. CLI validation: `--json=false`, `--cache=false`, `--uninstall /bad/arg`, etc. exit `2`!
+    let bad_cli_cases: &[&[&str]] = &[
+        &["--json=false"],
+        &["--cache=false"],
+        &["--llm=1"],
+        &["--uninstall", "/bad/arg"],
+        &["--doctor", "/bad/arg"],
+        &["--stats", "/bad/arg"],
+        &["--verify=a.log", "b.log"],
+        &["--purge", "a.log"],
+        &["--fix", "a.log"],
+        &["--dry-run", "a.log"],
+    ];
+    for case in bad_cli_cases {
+        let out = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(*case)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {case:?}, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 6. `--uninstall --dry-run --json` & `--uninstall --purge --json` symlink safety:
+    let iso_home = scratch.path().join("iso-home");
+    let iso_bin_dir = scratch.path().join("iso-bin");
+    let iso_cache = scratch.path().join("iso-cache");
+    let ext_canary = scratch.path().join("ext-canary");
+    fs::create_dir_all(&iso_home).unwrap();
+    fs::create_dir_all(&iso_bin_dir).unwrap();
+    fs::create_dir_all(&iso_cache).unwrap();
+    fs::create_dir_all(&ext_canary).unwrap();
+    let canary_file = ext_canary.join("must_survive.txt");
+    fs::write(&canary_file, b"precious").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ext_canary, iso_cache.join("update-tmp.symlink")).unwrap();
+    }
+    let bin_name = if cfg!(windows) { "zlog.exe" } else { "zlog" };
+    let iso_zlog = iso_bin_dir.join(bin_name);
+    fs::copy(zlog, &iso_zlog).unwrap();
+
+    let dry_out = Command::new(&iso_zlog)
+        .env("HOME", &iso_home)
+        .env("USERPROFILE", &iso_home)
+        .env("ZLOG_CACHE_DIR", &iso_cache)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--uninstall", "--purge", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    let dry_json = String::from_utf8(dry_out.stdout).unwrap();
+    assert!(dry_json.contains("\"dry_run\":true") && iso_zlog.exists(), "dry_json={dry_json}");
+
+    let real_out = Command::new(&iso_zlog)
+        .env("HOME", &iso_home)
+        .env("USERPROFILE", &iso_home)
+        .env("ZLOG_CACHE_DIR", &iso_cache)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--uninstall", "--purge", "--json"])
+        .output()
+        .unwrap();
+    assert!(real_out.status.success());
+    let real_json = String::from_utf8(real_out.stdout).unwrap();
+    assert!(
+        real_json.contains("\"dry_run\":false") && real_json.contains("\"binary_removed\":true"),
+        "real_json={real_json}"
+    );
+    assert!(!iso_zlog.exists(), "copied zlog binary must be removed");
+    assert!(canary_file.exists(), "symlink target outside cache must NEVER be deleted!");
+
+    // 7. `ZLOG_UPDATE_BASE_URL` trailing `/` trimming produces a clean single-slash URL:
+    let miss_mirror = scratch.path().join("missing-mirror");
+    let base_slash = format!("file://{}/", miss_mirror.display());
+    let slash_out = Command::new(zlog)
+        .env("ZLOG_UPDATE_LATEST_TAG", "v99.0.0")
+        .env("ZLOG_UPDATE_BASE_URL", &base_slash)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--update")
+        .output()
+        .unwrap();
+    assert!(!slash_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&slash_out.stderr).contains("//v99.0.0"),
+        "trailing slash must be trimmed: {}",
+        String::from_utf8_lossy(&slash_out.stderr)
+    );
+}
+
+#[test]
+fn round5_bijection_jsonl_around_filters_and_bounded_stdin_rss() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let scratch = TestScratchDir::new("round5");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Whitespace-only (`"   \n"`) & ANSI-only (`"\x1b[0m\n"`) bijection:
+    //    `t.log` passes `--verify` with 1 event (zero `<EMPTY>`), and never absorbs indented lines into `<EMPTY>`.
+    let t_log = scratch.path().join("t.log");
+    fs::write(
+        &t_log,
+        b"2026-12-30T10:00:00Z INFO single_real_event ok=1\n   \n\x1b[0m\n  \x1b[31m  \x1b[0m \n",
+    )
+    .unwrap();
+    let ver_t = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--verify")
+        .arg(&t_log)
+        .output()
+        .unwrap();
+    assert!(ver_t.status.success(), "stderr={}", String::from_utf8_lossy(&ver_t.stderr));
+    let ver_t_s = String::from_utf8(ver_t.stdout).unwrap();
+    assert!(
+        ver_t_s.contains("OK") && ver_t_s.contains("parallel=1 vs sequential=1"),
+        "whitespace/ANSI-only tail must yield 1 event on both paths: {ver_t_s}"
+    );
+
+    let dig_t = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--no-color")
+        .arg(&t_log)
+        .output()
+        .unwrap();
+    assert!(dig_t.status.success());
+    let dig_t_s = String::from_utf8(dig_t.stdout).unwrap();
+    assert!(!dig_t_s.contains("<EMPTY>"), "must never create phantom <EMPTY>: {dig_t_s}");
+
+    let indent_after_blank = scratch.path().join("indent_after_ws.log");
+    fs::write(&indent_after_blank, b"   \n\x1b[0m\n  orphan_indented_payload\n").unwrap();
+    let ver_ind = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--verify")
+        .arg(&indent_after_blank)
+        .output()
+        .unwrap();
+    assert!(ver_ind.status.success());
+    assert!(String::from_utf8_lossy(&ver_ind.stdout).contains("parallel=1 vs sequential=1"));
+
+    // 2. Key-order-independent JSONL severity & false-error guard (`0`, `{}`, `[]`, `null`, `false`, `""`):
+    let p_a =
+        zenlog::simd::parse_line(b"{\"level\":\"warn\",\"err\":\"ECONNRESET\",\"msg\":\"retry\"}");
+    let p_b =
+        zenlog::simd::parse_line(b"{\"err\":\"ECONNRESET\",\"level\":\"warn\",\"msg\":\"retry\"}");
+    assert_eq!(p_a.severity, zenlog::simd::Severity::Warn);
+    assert_eq!(p_b.severity, zenlog::simd::Severity::Warn, "JSON key order must not change level");
+
+    let p_no_lvl = zenlog::simd::parse_line(b"{\"err\":\"ECONNRESET\",\"msg\":\"failed\"}");
+    assert_eq!(p_no_lvl.severity, zenlog::simd::Severity::Error);
+
+    for benign in [
+        &b"{\"level\":\"info\",\"error\":0,\"msg\":\"healthy\"}"[..],
+        &b"{\"error\":0,\"level\":\"info\",\"msg\":\"healthy\"}"[..],
+        &b"{\"level\":\"info\",\"err\":{},\"msg\":\"healthy\"}"[..],
+        &b"{\"level\":\"info\",\"error\":[],\"msg\":\"healthy\"}"[..],
+    ] {
+        let p = zenlog::simd::parse_line(benign);
+        assert_eq!(p.severity, zenlog::simd::Severity::Info);
+        assert_eq!(p.body_bytes(), b"healthy");
+    }
+    let p_zero_nolvl = zenlog::simd::parse_line(b"{\"msg\":\"healthy\",\"error\":0,\"err\":{}}");
+    assert_ne!(p_zero_nolvl.severity, zenlog::simd::Severity::Error);
+
+    // 3. `zlog around --since ... T1` resolves `T1` against the filtered digest:
+    let around_log = scratch.path().join("around_since.log");
+    fs::write(
+        &around_log,
+        b"2026-12-30T10:00:00Z FATAL early_boot_crash code=1\n\
+          2026-12-30T10:00:01Z FATAL early_boot_crash code=2\n\
+          2026-12-30T10:00:02Z INFO steady_state step=1\n\
+          2026-12-30T10:10:00Z ERROR late_window_failure req=99\n",
+    )
+    .unwrap();
+    let ar_since = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["around", "--since", "2026-12-30T10:05:00Z", "T1", "--no-color"])
+        .arg(&around_log)
+        .output()
+        .unwrap();
+    assert!(ar_since.status.success(), "stderr={}", String::from_utf8_lossy(&ar_since.stderr));
+    let ar_since_s = String::from_utf8(ar_since.stdout).unwrap();
+    assert!(
+        ar_since_s.contains("late_window_failure") && ar_since_s.contains("line 4"),
+        "around --since must resolve T1 to L4 late_window_failure: {ar_since_s}"
+    );
+
+    // 4. Invalid `--since bad` / `--until bad`, `--doctor --uninstall`, and `diff - -` exit `2`:
+    let exit2_cases: &[&[&str]] = &[
+        &["--since", "bad", t_log.to_str().unwrap()],
+        &["--until", "not-a-timestamp", t_log.to_str().unwrap()],
+        &["around", "--since", "bad", "T1", t_log.to_str().unwrap()],
+        &["--doctor", "--uninstall"],
+        &["diff", "-", "-"],
+    ];
+    for case in exit2_cases {
+        let out = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(*case)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {case:?}, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 5. `ZLOG_CONFIG_DIR` set to volatile `/tmp/...` or relative path never mutates `~/.config/zlog`,
+    //    `--uninstall --dry-run --json` reports `purged:false` / `binary_removed:false`,
+    //    and bidi / Linuxbrew helpers work as specified:
+    assert!(zenlog::sys::sanitize_tty_str("x\u{202E}y", true).contains("\\u{202e}"));
+    assert!(zenlog::self_update::is_package_managed_binary(Path::new(
+        "/home/linuxbrew/.linuxbrew/bin/zlog"
+    )));
+
+    let iso_home = scratch.path().join("cfg-home");
+    let home_cfg_dir = iso_home.join(".config/zlog");
+    fs::create_dir_all(&home_cfg_dir).unwrap();
+    let home_cfg_file = home_cfg_dir.join("autoupdate");
+    fs::write(&home_cfg_file, b"on\n").unwrap();
+    let iso_bin_dir = scratch.path().join("cfg-bin");
+    fs::create_dir_all(&iso_bin_dir).unwrap();
+    let iso_zlog = iso_bin_dir.join(if cfg!(windows) { "zlog.exe" } else { "zlog" });
+    fs::copy(zlog, &iso_zlog).unwrap();
+
+    let dry = Command::new(&iso_zlog)
+        .env("HOME", &iso_home)
+        .env("USERPROFILE", &iso_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("ZLOG_CONFIG_DIR", "/tmp/zlog-nonexistent-volatile-cfg")
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--uninstall", "--purge", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_s = String::from_utf8(dry.stdout).unwrap();
+    assert!(
+        dry_s.contains("\"dry_run\":true")
+            && dry_s.contains("\"purged\":false")
+            && dry_s.contains("\"cache_purged\":false")
+            && dry_s.contains("\"binary_removed\":false")
+            && dry_s.contains("\"would_remove_binary\":true"),
+        "dry-run JSON must report false for actual mutations: {dry_s}"
+    );
+
+    let uninst = Command::new(&iso_zlog)
+        .env("HOME", &iso_home)
+        .env("USERPROFILE", &iso_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("ZLOG_CONFIG_DIR", "/tmp/zlog-nonexistent-volatile-cfg")
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--uninstall", "--purge", "--json"])
+        .output()
+        .unwrap();
+    assert!(uninst.status.success());
+    assert!(
+        home_cfg_file.exists(),
+        "volatile/relative ZLOG_CONFIG_DIR must NEVER fall back to deleting ~/.config/zlog/autoupdate!"
+    );
+
+    // 6. `>16 MiB` piped `stdin` on `zlog raw T1 -` stays strictly `< 12 MiB` Peak RSS!
+    let spill_scratch = scratch.path().join("stdin-spill");
+    fs::create_dir_all(&spill_scratch).unwrap();
+    let mut child = Command::new(zlog)
+        .env("TMPDIR", &spill_scratch)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1", "-", "-n", "3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(b"2026-12-30T10:00:00Z ERROR piped_huge_needle id=1\n").unwrap();
+        let mut blk = Vec::with_capacity(65_536);
+        while blk.len() + 64 <= 65_536 {
+            blk.extend_from_slice(
+                b"2026-12-30T10:00:01Z INFO steady_piped_filler batch=42 ok=true\n",
+            );
+        }
+        // Write ~18 MiB (> 16 MiB, > 4x the 4 MiB in-memory threshold)
+        for _ in 0..288 {
+            sin.write_all(&blk).unwrap();
+        }
+        sin.write_all(b"2026-12-30T10:00:02Z ERROR piped_huge_needle id=2\n").unwrap();
+        sin.flush().unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Ok(st_txt) = fs::read_to_string(format!("/proc/{}/status", child.id()))
+                && let Some(hwm_kib) = st_txt.lines().find_map(|l| {
+                    l.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok()
+                })
+            {
+                assert!(
+                    hwm_kib < 12 * 1024,
+                    "18 MiB piped `zlog raw T1 -` exceeded 12 MiB RSS: VmHWM={hwm_kib} KiB"
+                );
+            }
+        }
+    }
+    let pipe_out = child.wait_with_output().unwrap();
+    assert!(pipe_out.status.success(), "stderr={}", String::from_utf8_lossy(&pipe_out.stderr));
+    let pipe_s = String::from_utf8(pipe_out.stdout).unwrap();
+    assert!(
+        pipe_s.contains("1:piped_huge_needle id=1") && pipe_s.contains("piped_huge_needle id=2"),
+        "must replay spilled stdin accurately: {pipe_s}"
+    );
+    let leftover = fs::read_dir(&spill_scratch)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".zlog-tmp-stdin-"))
+        .count();
+    assert_eq!(leftover, 0, "RAII Drop must delete stdin spill temp file");
+}
+
+#[test]
+fn clean_convergence_r1_zrg_panic_eof_stats_and_ascii_llm() {
+    use std::process::Command;
+    let scratch = TestScratchDir::new("cc_r1");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+
+    // 1. Post-EOF `read()` count: `<64 KiB` streams must issue ZERO extra `read()` calls after `Ok(0)`!
+    struct CountingEofReader<'a> {
+        data: &'a [u8],
+        chunk_max: usize,
+        saw_eof: bool,
+        reads_after_eof: usize,
+    }
+    impl std::io::Read for CountingEofReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.data.is_empty() {
+                if self.saw_eof {
+                    self.reads_after_eof += 1;
+                } else {
+                    self.saw_eof = true;
+                }
+                return Ok(0);
+            }
+            let take = self.data.len().min(buf.len()).min(self.chunk_max);
+            buf[..take].copy_from_slice(&self.data[..take]);
+            self.data = &self.data[take..];
+            Ok(take)
+        }
+    }
+    let dflt = zenlog::stream::ScanFilter::default();
+    let mut r_term = CountingEofReader {
+        data: b"2026-12-31T10:00:00Z INFO boot ok\n2026-12-31T10:00:01Z ERROR crash code=7\n",
+        chunk_max: 29,
+        saw_eof: false,
+        reads_after_eof: 0,
+    };
+    let (st_term, _) = zenlog::stream::scan_reader_streaming(&mut r_term, 0, &dflt);
+    assert!(r_term.saw_eof);
+    assert_eq!(r_term.reads_after_eof, 0, "must never call read() after EOF on <64 KiB stream");
+    assert_eq!(st_term.total_events, 2);
+    assert!(!st_term.has_unterminated_tail);
+
+    let mut r_unterm = CountingEofReader {
+        data: b"2026-12-31T10:00:00Z ERROR head:\n  at frame_one (main.rs:10)",
+        chunk_max: 19,
+        saw_eof: false,
+        reads_after_eof: 0,
+    };
+    let (st_unterm, _) = zenlog::stream::scan_reader_streaming(&mut r_unterm, 0, &dflt);
+    assert!(r_unterm.saw_eof);
+    assert_eq!(
+        r_unterm.reads_after_eof, 0,
+        "must never call read() after EOF on unterminated tail"
+    );
+    assert_eq!(st_unterm.total_events, 1, "unterminated continuation frame must still stitch");
+    assert!(st_unterm.has_unterminated_tail);
+
+    // 2. `--stats` with `ZLOG_TELEMETRY` unset must NOT create `ZLOG_CACHE_DIR` or `telemetry.lock`!
+    let untouched_cache = scratch.path().join("untouched_cache");
+    for extra in [&[][..], &["--json"][..]] {
+        let out = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &untouched_cache)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .env_remove("ZLOG_TELEMETRY")
+            .arg("--stats")
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            !untouched_cache.exists(),
+            "--stats must not create cache dir when no telemetry exists"
+        );
+    }
+    let pre_v1 = untouched_cache.join("v1");
+    fs::create_dir_all(&pre_v1).unwrap();
+    let out_v1 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &untouched_cache)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .env_remove("ZLOG_TELEMETRY")
+        .arg("--stats")
+        .output()
+        .unwrap();
+    assert!(out_v1.status.success());
+    assert!(
+        !pre_v1.join("telemetry.lock").exists(),
+        "--stats must not create telemetry.lock when telemetry.jsonl is absent"
+    );
+
+    // 3. `zrg` raw delegation must NOT match Rust panic payload continuation lines + 100% format parity!
+    let cache_dir = scratch.path().join("cache");
+    let panic_log = scratch.path().join("panic_cont.log");
+    fs::write(
+        &panic_log,
+        concat!(
+            "2026-12-31T10:00:00Z ERROR standalone_needle_evt code=500\n",
+            "thread 'main' panicked at src/lib.rs:42:5:\n",
+            "standalone_needle_evt code=500\n",
+            "2026-12-31T10:00:01Z ERROR standalone_needle_evt code=502\n",
+        ),
+    )
+    .unwrap();
+    let dig_j = Command::new(zlog)
+        .env("PATH", "")
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&panic_log)
+        .output()
+        .unwrap();
+    assert!(dig_j.status.success());
+    let dig_s = String::from_utf8(dig_j.stdout).unwrap();
+    let needle_tid = if dig_s.find("\"id\":\"T1\"").unwrap()
+        < dig_s.find("standalone_needle_evt").unwrap()
+        && dig_s[dig_s.find("\"id\":\"T1\"").unwrap()..dig_s.find("standalone_needle_evt").unwrap()]
+            .find("\"id\":\"T2\"")
+            .is_none()
+    {
+        "T1"
+    } else {
+        "T2"
+    };
+    let raw_internal = Command::new(zlog)
+        .env("PATH", "")
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", needle_tid])
+        .arg(&panic_log)
+        .output()
+        .unwrap();
+    assert!(raw_internal.status.success());
+    let raw_internal_s = String::from_utf8(raw_internal.stdout).unwrap();
+    assert_eq!(
+        raw_internal_s, "1:standalone_needle_evt code=500\n4:standalone_needle_evt code=502\n",
+        "internal raw must skip Rust panic payload continuation on line 3"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub_bin = scratch.path().join("zrg_r1_bin");
+        fs::create_dir_all(&stub_bin).unwrap();
+        let fake_zrg = stub_bin.join("zrg");
+        fs::write(
+            &fake_zrg,
+            concat!(
+                "#!/bin/sh\n",
+                "printf '1:2026-12-31T10:00:00Z ERROR standalone_needle_evt code=500\\n'\n",
+                "printf '3:standalone_needle_evt code=500\\n'\n",
+                "printf '4:2026-12-31T10:00:01Z ERROR standalone_needle_evt code=502\\n'\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_zrg, fs::Permissions::from_mode(0o755)).unwrap();
+        let raw_zrg = Command::new(zlog)
+            .env("PATH", &stub_bin)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["raw", needle_tid])
+            .arg(&panic_log)
+            .output()
+            .unwrap();
+        assert!(raw_zrg.status.success());
+        let raw_zrg_s = String::from_utf8(raw_zrg.stdout).unwrap();
+        assert_eq!(
+            raw_zrg_s, raw_internal_s,
+            "zrg delegation must never emit false-positive panic continuation line 3 and must match fallback format"
+        );
+    }
+
+    // 4. `--llm` must emit 100% 7-bit plain ASCII even on >80-char multi-byte UTF-8 lines + `--bench -j 1 <file>`!
+    let utf8_log = scratch.path().join("utf8_llm.log");
+    let good_log = scratch.path().join("good_llm.log");
+    fs::write(&good_log, "2026-12-31T10:00:00Z INFO steady heartbeat ok=1\n").unwrap();
+    fs::write(
+        &utf8_log,
+        concat!(
+            "2026-12-31T10:00:00Z INFO steady heartbeat ok=1\n",
+            "2026-12-31T10:00:10Z ERROR caf\u{00e9}_gateway\u{2014}lat=42\u{00b5}s node=\u{03b1}\u{03b2}\u{03b3}_\u{1f680} detail=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz req=1\n",
+            "2026-12-31T10:00:20Z ERROR caf\u{00e9}_gateway\u{2014}lat=99\u{00b5}s node=\u{03b1}\u{03b2}\u{03b3}_\u{1f680} detail=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz req=2\n",
+        ),
+    )
+    .unwrap();
+    for args in [
+        vec!["--llm", utf8_log.to_str().unwrap()],
+        vec!["around", "--llm", "L2", utf8_log.to_str().unwrap()],
+        vec!["diff", "--llm", good_log.to_str().unwrap(), utf8_log.to_str().unwrap()],
+    ] {
+        let out = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.stdout.is_empty());
+        assert!(
+            out.stdout.iter().all(|&b| b < 0x80),
+            "--llm emitted non-ASCII byte for {args:?}: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let llm_dig = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--llm")
+        .arg(&utf8_log)
+        .output()
+        .unwrap();
+    let llm_dig_s = String::from_utf8(llm_dig.stdout).unwrap();
+    assert!(
+        llm_dig_s.contains("..."),
+        "--llm must truncate >80-char lines with ASCII '...': {llm_dig_s}"
+    );
+
+    let bench_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--bench", "-j", "1"])
+        .arg(&utf8_log)
+        .output()
+        .unwrap();
+    assert!(bench_out.status.success(), "zlog --bench -j 1 <file> failed");
+}
+
+#[test]
+fn round7_python_seam_json_blank_zrg_quotes_and_agent_home() {
+    use std::process::Command;
+    let dir = TestScratchDir::new("r7-regressions");
+    let cache_dir = dir.path().join("cache");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+
+    // 1. Exact 262_144-byte seam before `StopIteration: empty` and ANSI-colored exception
+    let py_seam = dir.path().join("py_seam.log");
+    let tb_pre =
+        b"Traceback (most recent call last):\n  File \"w.py\", line 4, in f\n    return next(it)\n";
+    let mut buf = Vec::with_capacity(1_200_000);
+    let pad_target = 262_144usize - tb_pre.len();
+    while buf.len() + 64 < pad_target {
+        buf.extend_from_slice(b"2026-12-31T10:00:00Z INFO steady heartbeat ok=true\n");
+    }
+    let rem = pad_target - buf.len();
+    assert!(rem >= 2);
+    buf.extend(std::iter::repeat_n(b'x', rem - 1));
+    buf.push(b'\n');
+    buf.extend_from_slice(tb_pre);
+    assert_eq!(buf.len(), 262_144);
+    buf.extend_from_slice(b"StopIteration: empty\n");
+    buf.extend_from_slice(
+        b"\x1b[31mTraceback (most recent call last):\x1b[0m\n\x1b[1;35mHttp404\x1b[0m: missing\n",
+    );
+    while buf.len() < 1_150_000 {
+        buf.extend_from_slice(b"2026-12-31T10:00:01Z INFO steady heartbeat ok=true\n");
+    }
+    fs::write(&py_seam, &buf).unwrap();
+    let v1 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--verify", "-j", "4"])
+        .arg(&py_seam)
+        .output()
+        .unwrap();
+    assert!(v1.status.success(), "py_seam verify failed: {}", String::from_utf8_lossy(&v1.stdout));
+
+    // 2. Exact 262_144-byte seam after Serilog `@x` and K8s CRI JSON followed by blank + indented line
+    for (name, rec) in [
+        (
+            "serilog_seam.log",
+            &b"{\"@t\":\"2026-12-30T10:00:00Z\",\"@l\":\"Error\",\"@m\":\"boom\",\"@x\":\"System.Exception: fail\"}\n"[..],
+        ),
+        (
+            "cri_seam.log",
+            &b"2026-12-30T10:00:00.000000000Z stderr F {\"msg\":\"boom\",\"stack\":\"err\"}\n"[..],
+        ),
+    ] {
+        let p = dir.path().join(name);
+        let mut jb = Vec::with_capacity(1_200_000);
+        let tgt = 262_144usize - rec.len();
+        while jb.len() + 64 < tgt {
+            jb.extend_from_slice(b"2026-12-31T10:00:00Z INFO steady heartbeat ok=true\n");
+        }
+        let r = tgt - jb.len();
+        jb.extend(std::iter::repeat_n(b'y', r - 1));
+        jb.push(b'\n');
+        jb.extend_from_slice(rec);
+        assert_eq!(jb.len(), 262_144);
+        jb.extend_from_slice(b"\n  at MyApp.Program.Main()\n");
+        while jb.len() < 1_150_000 {
+            jb.extend_from_slice(b"2026-12-31T10:00:01Z INFO steady heartbeat ok=true\n");
+        }
+        fs::write(&p, &jb).unwrap();
+        let vj = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--verify", "-j", "4"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(
+            vj.status.success(),
+            "{name} verify failed: {}",
+            String::from_utf8_lossy(&vj.stdout)
+        );
+    }
+
+    // 3. `zlog raw` with vs without `zrg` when a StandaloneHeader is followed by a stack frame
+    // that mutates primary_body into a separate multiline cluster T2 (`Traceback ... -> ValueError`)
+    let zrg_mix = dir.path().join("zrg_mix.log");
+    let mut zm = String::new();
+    zm.push_str("2026-12-30T10:00:00Z ERROR Traceback (most recent call last):\n");
+    zm.push_str("2026-12-30T10:00:01Z ERROR Traceback (most recent call last):\n");
+    zm.push_str("  File \"db.py\", line 12, in query\n");
+    zm.push_str("ValueError: timeout\n");
+    for _ in 0..80 {
+        zm.push_str("2026-12-30T10:00:02Z ERROR Traceback (most recent call last):\n");
+    }
+    fs::write(&zrg_mix, zm).unwrap();
+    let raw_with = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "-n", "5", "T2"])
+        .arg(&zrg_mix)
+        .output()
+        .unwrap();
+    let raw_without = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .env("PATH", "/nonexistent")
+        .args(["raw", "-n", "5", "T2"])
+        .arg(&zrg_mix)
+        .output()
+        .unwrap();
+    assert!(raw_with.status.success() && raw_without.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&raw_with.stdout),
+        String::from_utf8_lossy(&raw_without.stdout),
+        "zrg delegation diverged on multiline header!"
+    );
+    assert_eq!(String::from_utf8_lossy(&raw_with.stdout).lines().count(), 5);
+    assert!(
+        !String::from_utf8_lossy(&raw_with.stdout).lines().any(|l| l.starts_with("2:")),
+        "line 2 belongs to multiline T1, not single-line T2: {}",
+        String::from_utf8_lossy(&raw_with.stdout)
+    );
+
+    // 4. Quoted logfmt & messageless JSONL keep balanced quotes around dynamic placeholders
+    let qlog = dir.path().join("quoted.log");
+    fs::write(
+        &qlog,
+        "2026-12-30T10:00:00Z ERROR request failed ip=\"10.0.0.1\" latency='16ms' path=\"/api/v1/pay\"\n\
+         2026-12-30T10:00:01Z ERROR request failed ip=\"10.0.0.2\" latency='22ms' path=\"/api/v1/pay\"\n",
+    )
+    .unwrap();
+    let qout = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--llm")
+        .arg(&qlog)
+        .output()
+        .unwrap();
+    let qs = String::from_utf8(qout.stdout).unwrap();
+    assert!(qs.contains("ip=\"<IP>\""), "unbalanced double quote in template: {qs}");
+    assert!(qs.contains("latency='<DUR>'"), "unbalanced single quote in template: {qs}");
+
+    // 5. Invalid ZLOG_AGENT_HOME fails closed without touching HOME
+    let fake_home = dir.path().join("fake_home");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    let fc = Command::new(zlog)
+        .env("HOME", &fake_home)
+        .env("ZLOG_AGENT_HOME", "./rel_agent_home")
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--audit-agents", "--fix", "--json"])
+        .output()
+        .unwrap();
+    assert!(fc.status.success());
+    assert!(!fake_home.join(".claude/skills/zenlog/SKILL.md").exists());
+
+    // 6. `zlog raw` orphan indented event after blank line + `--json` & `--llm` 7-bit ASCII
+    let ind_log = dir.path().join("orphan_indented.log");
+    fs::write(
+        &ind_log,
+        "2026-12-29T10:00:00Z ERROR database connection refused host=db-1 note=caf\u{00e9}\n\n  ERROR database connection refused host=db-2 note=caf\u{00e9}\n2026-12-29T10:00:05Z ERROR database connection refused host=db-3 note=caf\u{00e9}\n",
+    )
+    .unwrap();
+    let ind_with = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "-n", "2", "T1"])
+        .arg(&ind_log)
+        .output()
+        .unwrap();
+    let ind_without = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .env("PATH", "/nonexistent")
+        .args(["raw", "-n", "2", "T1"])
+        .arg(&ind_log)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ind_with.stdout),
+        String::from_utf8_lossy(&ind_without.stdout)
+    );
+    assert!(String::from_utf8_lossy(&ind_with.stdout).lines().any(|l| l.starts_with("3:")));
+
+    let raw_llm = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "--llm", "-n", "2", "T1"])
+        .arg(&ind_log)
+        .output()
+        .unwrap();
+    assert!(raw_llm.status.success() && raw_llm.stdout.iter().all(|&b| b < 0x80));
+
+    let raw_json = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "--json", "-n", "2", "T1"])
+        .arg(&ind_log)
+        .output()
+        .unwrap();
+    assert!(raw_json.status.success());
+    let rj = String::from_utf8(raw_json.stdout).unwrap();
+    assert!(
+        rj.starts_with("{\"schema_version\":1,\"tool\":\"zlog\",\"mode\":\"raw\"")
+            && rj.contains("\"line\":3"),
+        "unexpected raw json: {rj}"
+    );
+
+    // 7. CR-only log checkpoint invalidated cleanly when a `\n` line is later appended
+    let cr_log = dir.path().join("cr_to_lf.log");
+    fs::write(
+        &cr_log,
+        b"2026-12-29T10:00:00Z INFO downloading 50%\r2026-12-29T10:00:01Z INFO downloading 100%\r",
+    )
+    .unwrap();
+    let _ = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg(&cr_log)
+        .output()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().append(true).open(&cr_log).unwrap();
+        f.write_all(b"2026-12-29T10:00:02Z ERROR checksum failed\n").unwrap();
+    }
+    let cached_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&cr_log)
+        .output()
+        .unwrap();
+    let uncached_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--no-cache", "--json"])
+        .arg(&cr_log)
+        .output()
+        .unwrap();
+    let cj = String::from_utf8(cached_out.stdout).unwrap();
+    let uj = String::from_utf8(uncached_out.stdout).unwrap();
+    let strip_cs = |s: &str| {
+        s.replace("\"cache_status\":\"cold_scan\"", "\"cache_status\":\"X\"")
+            .replace("\"cache_status\":\"uncached\"", "\"cache_status\":\"X\"")
+            .replace("\"cache_status\":\"append_delta\"", "\"cache_status\":\"X\"")
+    };
+    assert_eq!(strip_cs(&cj), strip_cs(&uj), "CR->LF append_delta diverged from cold scan");
+}
+
+#[test]
+fn round_b1_space_blank_span_jsonl_tb_seam_cri_grep_and_zrg_cap() {
+    use std::process::Command;
+    let dir = TestScratchDir::new("round_b1");
+    let cache_dir = dir.path().join("cache");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+
+    // 1. Space-padded blank lines inside multiline events count full raw byte span across 256 KiB seams
+    let sp_log = dir.path().join("space_blank_seam.log");
+    {
+        let mut buf = Vec::with_capacity(1_300_000);
+        let filler = b"2026-12-30T09:59:00Z INFO steady_tick seq=100\n";
+        let hdr = b"2026-12-30T10:00:00Z ERROR boom\n  at frame1\n";
+        while buf.len() + hdr.len() + filler.len() < 262_144 {
+            buf.extend_from_slice(filler);
+        }
+        let pad_len = 262_144 - buf.len() - hdr.len() - 1;
+        buf.extend(std::iter::repeat_n(b'x', pad_len));
+        buf.push(b'\n');
+        buf.extend_from_slice(hdr);
+        assert_eq!(buf.len(), 262_144);
+        let sp_line = format!("{}\n", " ".repeat(4_000));
+        for _ in 0..10 {
+            buf.extend_from_slice(sp_line.as_bytes());
+        }
+        buf.extend_from_slice(b"  at final_frame\n");
+        while buf.len() < 1_250_000 {
+            buf.extend_from_slice(filler);
+        }
+        fs::write(&sp_log, &buf).unwrap();
+    }
+    let v1 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--verify", "-j", "4"])
+        .arg(&sp_log)
+        .output()
+        .unwrap();
+    assert!(
+        v1.status.success(),
+        "space-padded blank seam --verify failed: {}\n{}",
+        String::from_utf8_lossy(&v1.stdout),
+        String::from_utf8_lossy(&v1.stderr)
+    );
+
+    // 2. JSONL Python Traceback header at 256 KiB seam agrees between single-line peek and EventStitcher
+    let tb_log = dir.path().join("jsonl_tb_seam.log");
+    {
+        let mut buf = Vec::with_capacity(1_300_000);
+        let filler = b"{\"level\":\"info\",\"msg\":\"steady_tick\"}\n";
+        let hdr = b"{\"level\":\"error\",\"msg\":\"Traceback (most recent call last):\"}\n";
+        while buf.len() + hdr.len() + filler.len() < 262_144 {
+            buf.extend_from_slice(filler);
+        }
+        let pad_len = 262_144 - buf.len() - hdr.len() - 1;
+        buf.extend(std::iter::repeat_n(b'y', pad_len));
+        buf.push(b'\n');
+        buf.extend_from_slice(hdr);
+        assert_eq!(buf.len(), 262_144);
+        buf.extend_from_slice(b"Http404: page not found\n");
+        while buf.len() < 1_250_000 {
+            buf.extend_from_slice(filler);
+        }
+        fs::write(&tb_log, &buf).unwrap();
+    }
+    let v2 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--verify", "-j", "4"])
+        .arg(&tb_log)
+        .output()
+        .unwrap();
+    assert!(
+        v2.status.success(),
+        "JSONL Python Traceback seam --verify failed: {}\n{}",
+        String::from_utf8_lossy(&v2.stdout),
+        String::from_utf8_lossy(&v2.stderr)
+    );
+
+    // 3. --grep matches synthesized `error=` body on K8s CRI JSONL and plain JSONL
+    let cri_log = dir.path().join("pod.log");
+    fs::write(
+        &cri_log,
+        b"2026-12-30T10:00:00.000000000Z stderr F {\"msg\":\"db\",\"err\":\"timeout\"}\n",
+    )
+    .unwrap();
+    let cri_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--json", "--grep", "error=timeout"])
+        .arg(&cri_log)
+        .output()
+        .unwrap();
+    assert!(cri_out.status.success());
+    let cri_s = String::from_utf8(cri_out.stdout).unwrap();
+    assert!(cri_s.contains("\"total_events\":1"), "CRI synthesized grep missed: {cri_s}");
+
+    let app_jsonl = dir.path().join("app.jsonl");
+    fs::write(&app_jsonl, b"{\"msg\":\"db\",\"err\":\"timeout\"}\n").unwrap();
+    let app_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--json", "--grep", "error"])
+        .arg(&app_jsonl)
+        .output()
+        .unwrap();
+    assert!(app_out.status.success());
+    let app_s = String::from_utf8(app_out.stdout).unwrap();
+    assert!(app_s.contains("\"total_events\":1"), "JSONL synthesized grep missed: {app_s}");
+
+    // 4. `zlog raw` 2 MiB zrg stdout cap strips incomplete trailing line and falls back cleanly
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let big_raw = dir.path().join("big_raw.log");
+        let mut raw_buf = Vec::with_capacity(2_200_000);
+        let a_seg = "A".repeat(524_240);
+        for i in 0..4 {
+            raw_buf.extend_from_slice(
+                format!("2026-12-30T10:00:0{i}Z ERROR gateway_fail payload={a_seg}\n").as_bytes(),
+            );
+        }
+        let b_seg = "B".repeat(8_000);
+        raw_buf.extend_from_slice(
+            format!("2026-12-30T10:00:04Z ERROR gateway_fail payload={b_seg}\n").as_bytes(),
+        );
+        fs::write(&big_raw, &raw_buf).unwrap();
+
+        let mock_bin = dir.path().join("mock_bin2");
+        fs::create_dir_all(&mock_bin).unwrap();
+        let mock_zrg = mock_bin.join("zrg");
+        // Emit `lno:off:line` for all 5 lines (> 2 MiB total so line 5 is cut mid-line by take(2 MiB))
+        fs::write(
+            &mock_zrg,
+            "#!/bin/sh\nawk '{ printf \"%d:%d:%s\\n\", NR, off, $0; off += length($0) + 1 }' \"$7\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mock_zrg, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_with_mock =
+            format!("{}:{}", mock_bin.display(), std::env::var("PATH").unwrap_or_default());
+        let zrg_cap_out = Command::new(zlog)
+            .env("PATH", &path_with_mock)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["raw", "-n", "5", "T1"])
+            .arg(&big_raw)
+            .output()
+            .unwrap();
+        let stream_out = Command::new(zlog)
+            .env("PATH", "/nonexistent")
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["raw", "-n", "5", "T1"])
+            .arg(&big_raw)
+            .output()
+            .unwrap();
+        assert!(zrg_cap_out.status.success() && stream_out.status.success());
+        assert_eq!(
+            zrg_cap_out.stdout.len(),
+            stream_out.stdout.len(),
+            "zrg 2 MiB cap truncated final match instead of falling back cleanly"
+        );
+        assert_eq!(zrg_cap_out.stdout, stream_out.stdout);
+    }
+}
+
+#[test]
+fn round_c1_streaming_raw_json_small_append_delta_and_private_perms() {
+    use std::process::Command;
+    let dir = TestScratchDir::new("round_c1");
+    let cache_dir = dir.path().join("custom_cache_leaf");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o777)).unwrap();
+    }
+
+    // 1. `< 64 KiB` initial scan -> `> 64 KiB` append_delta -> 3rd run MUST hit checkpoint (not cold_scan)
+    let grow_log = dir.path().join("grow_from_small.log");
+    {
+        let mut init = Vec::with_capacity(4096);
+        while init.len() < 4000 {
+            init.extend_from_slice(b"2026-12-30T10:00:00Z INFO boot_ok step=1\n");
+        }
+        fs::write(&grow_log, &init).unwrap();
+    }
+    let r1 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&grow_log)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&r1.stdout).contains("\"cache_status\":\"cold_scan\""));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cache_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "custom ZLOG_CACHE_DIR must be tightened to 0700");
+    }
+
+    {
+        let mut app = OpenOptions::new().append(true).open(&grow_log).unwrap();
+        for _ in 0..2500 {
+            app.write_all(b"2026-12-30T10:01:00Z INFO steady_req latency_ms=10\n").unwrap();
+        }
+    }
+    let r2 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&grow_log)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&r2.stdout).contains("\"cache_status\":\"append_delta\""),
+        "r2: {}",
+        String::from_utf8_lossy(&r2.stdout)
+    );
+
+    let r3 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&grow_log)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&r3.stdout).contains("\"cache_status\":\"hit\""),
+        "3rd run after <64KiB->100KiB append_delta regressed to cold_scan: {}",
+        String::from_utf8_lossy(&r3.stdout)
+    );
+
+    // 2. Streaming `zlog --json raw` emits valid JSON with `"matched":N`
+    let rj = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "--json", "-n", "25", "T1"])
+        .arg(&grow_log)
+        .output()
+        .unwrap();
+    assert!(rj.status.success());
+    let rj_str = String::from_utf8(rj.stdout).unwrap();
+    assert!(
+        rj_str.starts_with("{\"schema_version\":1,\"tool\":\"zlog\",\"mode\":\"raw\"")
+            && rj_str.trim_end().ends_with("\"matched\":25}"),
+        "unexpected streaming raw json: {rj_str}"
+    );
+
+    // 3. `--unwire-agents` preserves user-customized SKILL.md and `--stats` never mutates 0400 mode
+    let ag_home = dir.path().join("ag_home");
+    fs::create_dir_all(ag_home.join(".claude")).unwrap();
+    let _ = Command::new(zlog)
+        .env("ZLOG_AGENT_HOME", &ag_home)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--audit-agents", "--fix"])
+        .output()
+        .unwrap();
+    let skill_p = ag_home.join(".claude/skills/zenlog/SKILL.md");
+    let mut custom = fs::read_to_string(&skill_p).unwrap();
+    custom.push_str("\n# User custom note\n");
+    fs::write(&skill_p, &custom).unwrap();
+    let _ = Command::new(zlog)
+        .env("ZLOG_AGENT_HOME", &ag_home)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--unwire-agents")
+        .output()
+        .unwrap();
+    assert!(skill_p.is_file(), "--unwire-agents must not delete user-modified SKILL.md");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_TELEMETRY", "1")
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg(&grow_log)
+            .output()
+            .unwrap();
+        let tfile = cache_dir.join("telemetry.jsonl");
+        assert!(tfile.is_file());
+        fs::set_permissions(&tfile, fs::Permissions::from_mode(0o400)).unwrap();
+        let st_out = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("--stats")
+            .output()
+            .unwrap();
+        assert!(st_out.status.success());
+        assert_eq!(
+            fs::metadata(&tfile).unwrap().permissions().mode() & 0o777,
+            0o400,
+            "--stats mutated file permissions on disk"
+        );
+    }
+
+    // 4. Round-E1 seam & append_delta regressions:
+    //    (a) Python Traceback + CustomFailure + >32 KiB indented tail crossing 256 KiB seam passes `--verify`.
+    //    (b) Appending a mid-file UTF-8 BOM (`\xef\xbb\xbf`) produces identical JSON output under `append_delta` and `--no-cache`.
+    let seam_py = dir.path().join("seam_py_custom.log");
+    {
+        let mut buf = Vec::with_capacity(1_200_000);
+        let l64 = b"2026-12-29T12:00:00Z INFO steady_state_tick_worker_pool_ok=0001\n";
+        assert_eq!(l64.len(), 64);
+        for _ in 0..2496 {
+            buf.extend_from_slice(l64);
+        }
+        // Place a 30,000-byte INFO line inside Chunk 1's 100 KiB lookbehind (starts at 159,744 = 262,144 - 102,400)
+        assert_eq!(buf.len(), 262_144 - 102_400);
+        buf.extend_from_slice(b"2026-12-29T12:00:01Z INFO ");
+        buf.extend(core::iter::repeat_n(b'p', 30_000 - 27));
+        buf.push(b'\n');
+        buf.extend_from_slice(
+            b"2026-12-29T12:00:02Z ERROR Traceback (most recent call last): go!\n",
+        );
+        let mut f500 = b"  File \"worker.py\", line 10, in run ".to_vec();
+        f500.resize(499, b'x');
+        f500.push(b'\n');
+        for _ in 0..16 {
+            buf.extend_from_slice(&f500);
+        }
+        buf.extend_from_slice(b"CustomFailure: details below!\n");
+        for _ in 0..140 {
+            buf.extend_from_slice(&f500);
+        }
+        while buf.len() < 1_150_000 {
+            buf.extend_from_slice(l64);
+        }
+        fs::write(&seam_py, &buf).unwrap();
+    }
+    let vf = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .env("ZLOG_THREADS", "4")
+        .arg("--verify")
+        .arg(&seam_py)
+        .output()
+        .unwrap();
+    assert!(
+        vf.status.success(),
+        "--verify failed on Python Traceback + CustomFailure seam: {}",
+        String::from_utf8_lossy(&vf.stderr)
+    );
+
+    let bom_app = dir.path().join("bom_append.log");
+    fs::write(&bom_app, b"2026-12-29T12:00:00Z INFO boot ok\n").unwrap();
+    let _ = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg(&bom_app)
+        .output()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&bom_app).unwrap();
+        f.write_all(b"\xef\xbb\xbf2026-12-29T12:05:00Z ERROR boom\n").unwrap();
+    }
+    let delta_j = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&bom_app)
+        .output()
+        .unwrap();
+    let nocache_j = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["--no-cache", "--json"])
+        .arg(&bom_app)
+        .output()
+        .unwrap();
+    assert!(delta_j.status.success() && nocache_j.status.success());
+    let dj = String::from_utf8(delta_j.stdout).unwrap();
+    let nj = String::from_utf8(nocache_j.stdout).unwrap();
+    assert!(dj.contains("\"cache_status\":\"append_delta\""), "expected append_delta: {dj}");
+    for (a, b) in dj.lines().zip(nj.lines()) {
+        if a.contains("\"cache_status\"") || a.contains("\"scanned_tail_bytes\"") {
+            continue;
+        }
+        assert_eq!(a, b, "append_delta diverged from --no-cache on mid-file BOM:\n{dj}\nvs\n{nj}");
+    }
+
+    #[cfg(unix)]
+    {
+        let fake_xdg = dir.path().join("xdg_cache");
+        let victim = dir.path().join("victim_dir");
+        fs::create_dir_all(&fake_xdg).unwrap();
+        fs::create_dir_all(victim.join("v1/update-tmp.keep")).unwrap();
+        let victim_file = victim.join("v1/idx-deadbeef00000000.zlidx");
+        fs::write(&victim_file, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&victim, fake_xdg.join("zlog")).unwrap();
+
+        let fake_bin_dir = dir.path().join("fake_bin");
+        fs::create_dir_all(&fake_bin_dir).unwrap();
+        let copied_bin = fake_bin_dir.join("zlog-keep-test");
+        fs::copy(zlog, &copied_bin).unwrap();
+
+        let un_out = Command::new(&copied_bin)
+            .env_remove("ZLOG_CACHE_DIR")
+            .env("XDG_CACHE_HOME", &fake_xdg)
+            .env("HOME", dir.path())
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--uninstall", "--purge", "--json"])
+            .output()
+            .unwrap();
+        assert!(un_out.status.success());
+        assert!(
+            victim_file.exists() && victim.join("v1/update-tmp.keep").exists(),
+            "symlinked XDG_CACHE_HOME/zlog must never be traversed or purged"
+        );
+    }
+
+    let wasm_bin = dir.path().join("mod.wasm");
+    fs::write(&wasm_bin, b"\x00asm\x01\x00\x00\x00ERROR fake\n").unwrap();
+    let wasm_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg(&wasm_bin)
+        .output()
+        .unwrap();
+    assert_eq!(wasm_out.status.code(), Some(3), "expected exit 3 on .wasm binary");
+
+    // Round F1: `zlog raw` JSONL `\uXXXX` escape + `>= 32 KiB` single-line event near continuations
+    let jl_esc = dir.path().join("u_esc.jsonl");
+    fs::write(
+        &jl_esc,
+        b"{\"ts\":\"2026-12-30T10:00:00Z\",\"level\":\"error\",\"msg\":\"\\u0064eadlock_detected tx=1\"}\n\
+          {\"ts\":\"2026-12-30T10:00:01Z\",\"level\":\"error\",\"msg\":\"deadlock_detected tx=2\"}\n",
+    )
+    .unwrap();
+    let raw_esc = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&jl_esc)
+        .args(["-n", "1"])
+        .output()
+        .unwrap();
+    assert!(raw_esc.status.success());
+    let raw_esc_s = String::from_utf8(raw_esc.stdout).unwrap();
+    assert!(
+        raw_esc_s.contains("1:deadlock_detected tx=1"),
+        "expected line 1 match on JSONL \\uXXXX escape, got: {raw_esc_s}"
+    );
+
+    let big32k = dir.path().join("big32k.log");
+    {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"2026-12-30T10:00:00Z ERROR fatal_db_crash ");
+        b.extend(core::iter::repeat_n(b'x', 32_800));
+        b.extend_from_slice(b"\n  standalone indented note\n2026-12-30T10:00:01Z INFO header:\n  absorbed detail\n2026-12-30T10:00:02Z ERROR fatal_db_crash ");
+        b.extend(core::iter::repeat_n(b'y', 32_800));
+        b.push(b'\n');
+        fs::write(&big32k, b).unwrap();
+    }
+    let raw_32k = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&big32k)
+        .args(["-n", "1"])
+        .output()
+        .unwrap();
+    assert!(raw_32k.status.success());
+    let raw_32k_s = String::from_utf8(raw_32k.stdout).unwrap();
+    assert!(
+        raw_32k_s.starts_with("1:"),
+        "expected line 1 match on >=32KiB single-line event, got prefix: {:?}",
+        &raw_32k_s[..raw_32k_s.len().min(80)]
+    );
+
+    // Round F1: Multi-target `zlog --json` with handoff target emits a single valid JSON object
+    let fake_pq = dir.path().join("events.parquet");
+    fs::write(&fake_pq, b"PAR1\x00\x00\x00\x00PAR1").unwrap();
+    let ok_log = dir.path().join("ok.log");
+    fs::write(&ok_log, b"2026-12-30T10:00:00Z ERROR boom\n").unwrap();
+    let mj1 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&fake_pq)
+        .arg(&ok_log)
+        .output()
+        .unwrap();
+    assert_eq!(mj1.status.code(), Some(3));
+    let mj1_s = String::from_utf8(mj1.stdout).unwrap();
+    assert_eq!(
+        mj1_s.lines().count(),
+        1,
+        "expected exactly 1 JSON document on stdout for mixed handoff+log, got: {mj1_s}"
+    );
+    assert!(mj1_s.contains("\"source\":\"1 log inputs\""));
+
+    let mj2 = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--json")
+        .arg(&fake_pq)
+        .arg(&wasm_bin)
+        .output()
+        .unwrap();
+    assert_eq!(mj2.status.code(), Some(3));
+    let mj2_s = String::from_utf8(mj2.stdout).unwrap();
+    assert_eq!(
+        mj2_s.lines().count(),
+        1,
+        "expected exactly 1 JSON error document on stdout for dual handoffs, got: {mj2_s}"
+    );
+    assert!(mj2_s.contains("\"error\":\"handoff_to_zpeek\""));
+
+    // Round G1: mid-token ANSI escape in `zlog raw` + `is_multiline` retention across SOFT_STATE_BYTES
+    // + `0644`/symlinked `~/.config/zlog/autoupdate` + file-symlinked `SKILL.md` + duplicate `-` + `--json` errors
+    let ansi_log = dir.path().join("ansi_mid.log");
+    {
+        let mut s = String::from(
+            "2026-12-29T12:00:00Z ERROR payment_\x1b[31mgateway\x1b[0m_timeout shard=0\n",
+        );
+        for _ in 0..80 {
+            s.push_str("2026-12-29T12:00:01Z ERROR payment_gateway_timeout shard=1\n");
+        }
+        fs::write(&ansi_log, s).unwrap();
+    }
+    let ansi_raw = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&ansi_log)
+        .args(["-n", "1"])
+        .output()
+        .unwrap();
+    assert!(ansi_raw.status.success());
+    assert!(
+        String::from_utf8(ansi_raw.stdout)
+            .unwrap()
+            .starts_with("1:payment_gateway_timeout shard=0"),
+        "expected mid-token ANSI line 1 to match"
+    );
+
+    let stack_cap = dir.path().join("stack_cap.jsonl");
+    {
+        let pad = "x".repeat(1850);
+        let mut s = String::new();
+        for k in 0..195 {
+            s.push_str(&format!(
+                "{{\"level\":\"warn\",\"msg\":\"warmup_distinct_{k}\",\"stack\":\"{pad}\"}}\n"
+            ));
+        }
+        s.push_str("{\"level\":\"warn\",\"msg\":\"billing_webhook_delivery_failed\"}\n");
+        let tail = "y".repeat(900);
+        s.push_str(&format!("{{\"level\":\"warn\",\"msg\":\"billing_webhook_delivery_failed\",\"stack\":\"Error: 502\\n  at sendWebhook (hook.js:42:9)\\n{tail}\"}}\n"));
+        fs::write(&stack_cap, s).unwrap();
+    }
+    let sc_raw = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&stack_cap)
+        .output()
+        .unwrap();
+    assert!(sc_raw.status.success());
+    let sc_raw_s = String::from_utf8(sc_raw.stdout).unwrap();
+    assert!(
+        sc_raw_s.contains("at sendWebhook"),
+        "JSON stack trace must not be stripped: {sc_raw_s}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let g1_home = dir.path().join("g1_home");
+        let g1_cfg = g1_home.join(".config/zlog");
+        let g1_sk_dir = g1_home.join(".claude/skills/zenlog");
+        fs::create_dir_all(&g1_cfg).unwrap();
+        fs::create_dir_all(&g1_sk_dir).unwrap();
+        let real_bin_dir = dir.path().join("g1_bin");
+        fs::create_dir_all(&real_bin_dir).unwrap();
+        let real_zlog = real_bin_dir.join("zlog");
+        fs::copy(zlog, &real_zlog).unwrap();
+
+        let cfg_p = g1_cfg.join("autoupdate");
+        fs::write(&cfg_p, "on\n").unwrap();
+        fs::set_permissions(&cfg_p, fs::Permissions::from_mode(0o644)).unwrap();
+        let au_out = Command::new(&real_zlog)
+            .env("HOME", &g1_home)
+            .env_remove("ZLOG_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZLOG_OFFLINE")
+            .env_remove("ZLOG_NO_AUTO_UPDATE")
+            .env_remove("ZLOG_AUTO_UPDATE")
+            .args(["--auto-update", "status"])
+            .output()
+            .unwrap();
+        let au_s = String::from_utf8(au_out.stdout).unwrap();
+        assert!(au_s.contains("on (config file"), "0644 autoupdate must be accepted: {au_s}");
+
+        let store_sk = dir.path().join("nix_skill.md");
+        fs::write(&store_sk, "# ZenLog\nname: zenlog\n").unwrap();
+        fs::set_permissions(&store_sk, fs::Permissions::from_mode(0o444)).unwrap();
+        symlink(&store_sk, g1_sk_dir.join("SKILL.md")).unwrap();
+        let ag_out = Command::new(&real_zlog)
+            .env("ZLOG_AGENT_HOME", &g1_home)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--audit-agents", "--fix"])
+            .output()
+            .unwrap();
+        let ag_s = String::from_utf8(ag_out.stdout).unwrap();
+        assert!(ag_s.contains("WIRED"), "file-symlinked SKILL.md must report WIRED: {ag_s}");
+    }
+
+    let dup_stdin = Command::new(zlog).args(["-", "-"]).output().unwrap();
+    assert_eq!(dup_stdin.status.code(), Some(2));
+    let miss_json = Command::new(zlog)
+        .args(["--json", dir.path().join("nope.log").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(miss_json.status.code(), Some(1));
+    assert!(
+        String::from_utf8(miss_json.stdout)
+            .unwrap()
+            .starts_with("{\"schema_version\":1,\"tool\":\"zlog\",\"error\":\"io_error\"")
+    );
+
+    // Round H1: ANSI/JSON-escaped Python traceback seam + `--verify` + `zlog raw` parity,
+    // `\u001b` Docker JSONL ANSI strip, `/etc` root-owned config dir `--auto-update`, & `--auto-update --json --purge`
+    let py_seam = dir.path().join("py_ansi_seam.log");
+    {
+        let mut buf = Vec::with_capacity(1_100_000);
+        let pad_ln = b"2026-01-01T00:00:00Z INFO healthy heartbeat ok\n";
+        while buf.len() + 128 < 262_144 {
+            buf.extend_from_slice(pad_ln);
+        }
+        let tb_hdr_prefix = b"2026-01-01T00:00:00Z ERROR ";
+        let tb_hdr_suffix = b" \x1b[31mTraceback\x1b[0m (most recent call last):\n";
+        let need_pad = 262_144 - buf.len() - tb_hdr_prefix.len() - tb_hdr_suffix.len();
+        buf.extend_from_slice(tb_hdr_prefix);
+        buf.extend(core::iter::repeat_n(b'p', need_pad));
+        buf.extend_from_slice(tb_hdr_suffix);
+        assert_eq!(buf.len(), 262_144);
+        buf.extend_from_slice(b"StopIteration: cursor_exhausted\n");
+        while buf.len() < 1_100_000 {
+            buf.extend_from_slice(pad_ln);
+        }
+        fs::write(&py_seam, buf).unwrap();
+    }
+    let ver_py = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--verify")
+        .arg(&py_seam)
+        .output()
+        .unwrap();
+    assert!(
+        ver_py.status.success(),
+        "verify mismatch on ANSI py tb seam: {}",
+        String::from_utf8_lossy(&ver_py.stdout)
+    );
+    let raw_py = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "T1"])
+        .arg(&py_seam)
+        .output()
+        .unwrap();
+    assert!(raw_py.status.success());
+    assert!(String::from_utf8(raw_py.stdout).unwrap().contains("StopIteration: cursor_exhausted"));
+
+    let docker_ansi = dir.path().join("docker_u001b.jsonl");
+    fs::write(
+        &docker_ansi,
+        b"{\"log\":\"\\u001b[31m2026-12-29T12:00:00Z ERROR\\u001b[0m disk full on /var/data/shard1\\n\",\"stream\":\"stderr\",\"time\":\"2026-12-29T12:00:00Z\"}\n",
+    )
+    .unwrap();
+    let da_out = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .arg("--llm")
+        .arg(&docker_ansi)
+        .output()
+        .unwrap();
+    let da_s = String::from_utf8(da_out.stdout).unwrap();
+    assert!(
+        da_s.contains("disk full on") && !da_s.contains("\\x1b") && !da_s.contains("\x1b"),
+        "got: {da_s}"
+    );
+
+    let au_json_err =
+        Command::new(zlog).args(["--auto-update", "--json", "--purge"]).output().unwrap();
+    assert_eq!(au_json_err.status.code(), Some(2));
+    assert!(String::from_utf8(au_json_err.stdout).unwrap().contains("\"error\":\"cli_error\""));
+
+    #[cfg(unix)]
+    {
+        let etc_st = Command::new(zlog)
+            .env("ZLOG_CONFIG_DIR", "/etc")
+            .args(["--auto-update", "status"])
+            .output()
+            .unwrap();
+        assert!(etc_st.status.success());
+        let etc_bad = Command::new(zlog)
+            .env("ZLOG_CONFIG_DIR", "/etc")
+            .args(["--auto-update", "badarg"])
+            .output()
+            .unwrap();
+        assert_eq!(etc_bad.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn round_i1_stow_folded_skills_long_grep_raw_and_compressed_stdin() {
+    use std::process::{Command, Stdio};
+    let scratch = TestScratchDir::new("round-i1");
+    let zlog = env!("CARGO_BIN_EXE_zlog");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. `zlog raw --grep needle` on > 4096-byte single-line event preserves full body past 4096B
+    let long_log = scratch.path().join("long5k.log");
+    let mut line = String::from("2026-01-01T00:00:00Z ERROR prefix ");
+    line.push_str(&"x".repeat(4400));
+    line.push_str(" tail_secret_marker_99\n");
+    fs::write(&long_log, &line).unwrap();
+    let raw_g = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "--grep", "tail_secret_marker_99", "T1"])
+        .arg(&long_log)
+        .output()
+        .unwrap();
+    assert!(raw_g.status.success(), "stderr: {}", String::from_utf8_lossy(&raw_g.stderr));
+    assert!(String::from_utf8(raw_g.stdout).unwrap().contains("tail_secret_marker_99"));
+
+    // 2. `.gz` log piped via `stdin` (`-`) transparently decodes in both digest & `raw`, while PDF on `stdin` exits 3
+    {
+        use flate2::{Compression, write::GzEncoder};
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(b"2026-01-01T00:00:00Z ERROR gzip_stdin_boom shard=7\n").unwrap();
+        let gz_bytes = enc.finish().unwrap();
+
+        let mut ch = Command::new(zlog)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--llm", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(&gz_bytes).unwrap();
+        let out = ch.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8(out.stdout).unwrap().contains("gzip_stdin_boom"));
+
+        let mut ch_pdf = Command::new(zlog)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch_pdf.stdin.take().unwrap().write_all(b"%PDF-1.7\n1 0 obj\n").unwrap();
+        let pdf_out = ch_pdf.wait_with_output().unwrap();
+        assert_eq!(pdf_out.status.code(), Some(3));
+    }
+
+    // 3. GNU Stow tree-folded `skills/zenlog -> dotfiles/...` and symlinked `~/.config/zlog -> dotfiles/...`
+    //    are NEVER deleted or left dangling by `--unwire-agents` or `--uninstall --purge`
+    #[cfg(unix)]
+    {
+        let stow_repo = scratch.path().join("stow-repo");
+        let stow_skill_dir = stow_repo.join("claude/zenlog");
+        let stow_cfg_dir = stow_repo.join("zlog-cfg");
+        fs::create_dir_all(&stow_skill_dir).unwrap();
+        fs::create_dir_all(&stow_cfg_dir).unwrap();
+        fs::write(stow_skill_dir.join("SKILL.md"), zenlog::agents::EMBEDDED_SKILL_MD).unwrap();
+        fs::write(stow_cfg_dir.join("autoupdate"), "off\n").unwrap();
+
+        let fake_home = scratch.path().join("stow-home");
+        fs::create_dir_all(fake_home.join(".claude/skills")).unwrap();
+        fs::create_dir_all(fake_home.join(".config")).unwrap();
+        std::os::unix::fs::symlink(&stow_skill_dir, fake_home.join(".claude/skills/zenlog"))
+            .unwrap();
+        std::os::unix::fs::symlink(&stow_cfg_dir, fake_home.join(".config/zlog")).unwrap();
+
+        let uw = Command::new(zlog)
+            .env("ZLOG_AGENT_HOME", &fake_home)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--unwire-agents", "--json"])
+            .output()
+            .unwrap();
+        assert!(uw.status.success());
+        assert!(String::from_utf8(uw.stdout).unwrap().contains("\"unwired\":0"));
+        assert!(stow_skill_dir.join("SKILL.md").is_file(), "Stow repo SKILL.md must be preserved");
+        assert!(
+            fake_home.join(".claude/skills/zenlog").is_dir(),
+            "Stow directory symlink must not become dangling"
+        );
+
+        let un_dry = Command::new(zlog)
+            .env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZLOG_CONFIG_DIR")
+            .env("ZLOG_AGENT_HOME", &fake_home)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--uninstall", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert!(un_dry.status.success());
+        assert!(String::from_utf8(un_dry.stdout).unwrap().contains("\"would_unwire_agents\":0"));
+
+        let tmp_bin_dir = scratch.path().join("tmp-bin");
+        fs::create_dir_all(&tmp_bin_dir).unwrap();
+        let tmp_zlog = tmp_bin_dir.join("zlog");
+        fs::copy(zlog, &tmp_zlog).unwrap();
+        let un_real = Command::new(&tmp_zlog)
+            .env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("ZLOG_CONFIG_DIR")
+            .env("ZLOG_AGENT_HOME", &fake_home)
+            .env("ZLOG_CACHE_DIR", &cache_dir)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--uninstall", "--purge", "--json"])
+            .output()
+            .unwrap();
+        assert!(un_real.status.success());
+        assert!(stow_cfg_dir.join("autoupdate").is_file(), "Stow config file must be preserved");
+        assert!(fake_home.join(".config/zlog").is_dir(), "Stow config symlink must stay intact");
+        assert!(stow_skill_dir.join("SKILL.md").is_file(), "Stow skill file must be preserved");
+    }
+
+    // 4. `around` and `raw` on `stdin` (`-`) enforce dataset/binary handoff (exit 3),
+    //    `.tar.gz`/`.xz` archives exit 3, and JSONL synthesized `err` field matches line 1 in `zlog raw`
+    for args in [&["around", "L1", "-"][..], &["raw", "T1", "-"][..]] {
+        let mut ch = Command::new(zlog)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(b"PAR1\x00\x00\x00\x00\n").unwrap();
+        assert_eq!(ch.wait_with_output().unwrap().status.code(), Some(3));
+    }
+
+    let tgz = scratch.path().join("bundle.tar.gz");
+    fs::write(&tgz, b"\x1f\x8b\x08\x00").unwrap();
+    let xz = scratch.path().join("rot.log.xz");
+    fs::write(&xz, b"\xfd7zXZ\x00").unwrap();
+    for ap in [&tgz, &xz] {
+        let ao = Command::new(zlog).env("ZLOG_NO_AUTO_UPDATE", "1").arg(ap).output().unwrap();
+        assert_eq!(ao.status.code(), Some(3));
+    }
+
+    let j_synth = scratch.path().join("synth.jsonl");
+    {
+        let mut s = String::from(
+            "{\"level\":\"error\",\"msg\":\"db fail\",\"err\":\"connection_reset\"}\n",
+        );
+        for _ in 0..70 {
+            s.push_str("{\"level\":\"error\",\"msg\":\"db fail | error=connection_reset\"}\n");
+        }
+        fs::write(&j_synth, s).unwrap();
+    }
+    let jr = Command::new(zlog)
+        .env("ZLOG_CACHE_DIR", &cache_dir)
+        .env("ZLOG_NO_AUTO_UPDATE", "1")
+        .args(["raw", "-n", "1", "T1"])
+        .arg(&j_synth)
+        .output()
+        .unwrap();
+    assert!(jr.status.success());
+    assert!(
+        String::from_utf8(jr.stdout).unwrap().starts_with("1:"),
+        "zlog raw must emit line 1 first even when zrg is on PATH"
+    );
+
+    // 5. Round K1: `--bench -` on dataset/binary stdin exits 3, and symlink-shared `skills/` reports WIRED for all sharing agents
+    {
+        let mut ch = Command::new(zlog)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--json", "--bench", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(b"PAR1\x00\x00\x00\x00").unwrap();
+        let bo = ch.wait_with_output().unwrap();
+        assert_eq!(bo.status.code(), Some(3));
+        assert!(String::from_utf8(bo.stdout).unwrap().contains("handoff_to_zpeek"));
+    }
+    #[cfg(unix)]
+    {
+        let sh_home = scratch.path().join("shared-skills-home");
+        fs::create_dir_all(sh_home.join(".cursor")).unwrap();
+        fs::create_dir_all(sh_home.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(sh_home.join(".agents/skills"), sh_home.join(".cursor/skills"))
+            .unwrap();
+        let ao = Command::new(zlog)
+            .env("ZLOG_AGENT_HOME", &sh_home)
+            .env("ZLOG_NO_AUTO_UPDATE", "1")
+            .args(["--audit-agents", "--fix", "--json"])
+            .output()
+            .unwrap();
+        assert!(ao.status.success());
+        let js = String::from_utf8(ao.stdout).unwrap();
+        assert!(
+            !js.contains("\"installed\":true,\"wired\":false"),
+            "all installed agents sharing symlinked skills/ must report wired:true: {js}"
+        );
+    }
+}

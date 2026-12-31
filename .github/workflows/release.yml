@@ -40,6 +40,11 @@ jobs:
           grep -q "^## v$version" CHANGELOG.md
           ./scripts/set-repo-url.sh --check
           cmp skills/zenlog/SKILL.md .agents/skills/zenlog/SKILL.md
+          test "$(grep -Ec '^[[:space:]]*sha256 "[0-9a-f]{64}"$' HomebrewFormula/zenlog.rb)" -eq 4
+          if grep -Eq 'sha256 "0{64}"' HomebrewFormula/zenlog.rb; then
+            echo "error: placeholder zero sha256 in HomebrewFormula/zenlog.rb" >&2
+            exit 1
+          fi
           if grep -q 'your-org/' Cargo.toml; then
             echo "error: placeholder repository slug in Cargo.toml" >&2
             exit 1
@@ -59,7 +64,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
@@ -187,6 +192,27 @@ jobs:
           fi
           LC_ALL=C sort < <(sha256sum "${files[@]}") -k2 > SHA256SUMS
           sha256sum -c SHA256SUMS
+          ver="${GITHUB_REF_NAME#v}"
+          sum_for() { awk -v f="zenlog-${ver}-$1.tar.gz" '$2 == f || $2 == "*"f { print $1; exit }' SHA256SUMS; }
+          s_m_arm="$(sum_for aarch64-apple-darwin)"
+          s_m_x64="$(sum_for x86_64-apple-darwin)"
+          s_l_arm="$(sum_for aarch64-unknown-linux-musl)"
+          s_l_x64="$(sum_for x86_64-unknown-linux-musl)"
+          for h in "$s_m_arm" "$s_m_x64" "$s_l_arm" "$s_l_x64"; do
+            [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "error: missing Homebrew formula sha256" >&2; exit 1; }
+          done
+          awk -v v="$ver" -v ma="$s_m_arm" -v mx="$s_m_x64" -v la="$s_l_arm" -v lx="$s_l_x64" '
+            /^[[:space:]]*version "/ { sub(/"[^"]+"/, "\"" v "\"") }
+            /aarch64-apple-darwin/ { next_sha = ma }
+            /x86_64-apple-darwin/ { next_sha = mx }
+            /aarch64-unknown-linux-musl/ { next_sha = la }
+            /x86_64-unknown-linux-musl/ { next_sha = lx }
+            /^[[:space:]]*sha256 "/ && next_sha != "" { sub(/"[0-9a-f]+"/, "\"" next_sha "\""); next_sha = "" }
+            { print }
+          ' ../HomebrewFormula/zenlog.rb > zenlog.rb
+          for h in "$s_m_arm" "$s_m_x64" "$s_l_arm" "$s_l_x64"; do
+            grep -q "\"$h\"" zenlog.rb
+          done
           cd ..
           awk -v h="## $GITHUB_REF_NAME" '
             /^## / { on = (index($0 " ", h " ") == 1); next }

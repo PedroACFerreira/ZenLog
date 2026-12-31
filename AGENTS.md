@@ -11,7 +11,7 @@
 - `src/rank.rs`, `src/render.rs`: decides what is worth showing, then prints text, `--llm`, or `--json`.
 - `src/around_diff.rs`: the `around`, `diff`, and `raw` commands.
 - `src/cache.rs`, `src/auth.rs`: `ZLOGIDX1` checkpoints and their keyed authentication.
-- `src/agents.rs`, `src/tools.rs`, `src/telemetry.rs`: agent skill files, `--doctor`/`--verify`/`--bench`/`--update`, and opt-in counters.
+- `src/agents.rs`, `src/tools.rs`, `src/self_update.rs`, `src/telemetry.rs`: agent skill files, `--doctor`/`--verify`/`--bench`/`--uninstall`, verified `--update` and 24-hour standalone auto-update checks, and opt-in counters.
 - `src/sys.rs`: platform calls, private files, and worker limits.
 - `tests/`: one file per area. Regressions go in `tests/audit_regressions.rs`.
 
@@ -21,7 +21,7 @@
 2. A checkpoint may only change speed, never the answer. If a checkpoint looks wrong in any way, ignore it and scan the file.
 3. The parallel scan must match a sequential one. `zlog --verify <FILE>` compares them.
 4. Keep memory bounded. No `mmap`, and no reading a whole file into memory.
-5. No network access outside `--update`.
+5. Log reading never uses the network; network access is limited to `--update` and the 24-hour standalone background update check (disabled by `--auto-update off`, `ZLOG_NO_AUTO_UPDATE=1`, or `ZLOG_OFFLINE=1`).
 6. `skills/zenlog/SKILL.md` and `.agents/skills/zenlog/SKILL.md` must stay identical.
 7. When a flag or default changes, update `--help`, `README.md`, `site/index.html`, and the skill files together.
 8. `README.md`, `site/`, and the SVGs use no em-dashes or en-dashes, and every "times faster" headline says "up to". See `site/DESIGN.md`.

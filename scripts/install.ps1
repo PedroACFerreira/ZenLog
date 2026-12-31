@@ -41,9 +41,42 @@ param(
     $ProgressPreference = 'SilentlyContinue'
 
     $RepoSlug = 'PedroACFerreira/ZenLog'
-    $Target = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {
-        'aarch64-pc-windows-msvc'
-    } else {
+
+    function Get-NativeWinArch {
+        try {
+            $regKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+            $regVal = (Get-ItemProperty -LiteralPath $regKey -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop).PROCESSOR_ARCHITECTURE
+            if ($regVal) {
+                $ra = "$regVal".Trim().ToUpperInvariant()
+                if ($ra -in @('ARM64', 'AMD64', 'X86')) { return $ra }
+            }
+        } catch {}
+        $rtArch = ''
+        try {
+            $rt = ('System.Runtime.InteropServices.RuntimeInformation' -as [type])
+            if ($rt) {
+                $osArch = "$($rt::OSArchitecture)".Trim().ToUpperInvariant()
+                if ($osArch -eq 'ARM64') { return 'ARM64' }
+                if ($osArch -eq 'X64') { $rtArch = 'AMD64' }
+                elseif ($osArch -eq 'X86') { $rtArch = 'X86' }
+            }
+        } catch {}
+        if ($env:PROCESSOR_ARCHITEW6432) {
+            return "$env:PROCESSOR_ARCHITEW6432".Trim().ToUpperInvariant()
+        }
+        if ($rtArch) { return $rtArch }
+        if ($env:PROCESSOR_ARCHITECTURE) {
+            return "$env:PROCESSOR_ARCHITECTURE".Trim().ToUpperInvariant()
+        }
+        ''
+    }
+
+    function Get-NativeWindowsTarget {
+        $arch = Get-NativeWinArch
+        if (-not [Environment]::Is64BitOperatingSystem -or $arch -eq 'X86') {
+            throw 'prebuilt Windows binaries require 64-bit x86_64 or ARM64; install from source with cargo'
+        }
+        if ($arch -eq 'ARM64') { return 'aarch64-pc-windows-msvc' }
         'x86_64-pc-windows-msvc'
     }
 
@@ -57,6 +90,8 @@ param(
     }
 
     function Resolve-Prefix([string]$Raw) {
+        if ($Raw -match '^[\\/]{2}\?[\\/]UNC[\\/](.+)$') { $Raw = '\\' + $Matches[1] }
+        elseif ($Raw -match '^[\\/]{2}\?[\\/]([A-Za-z]:.*)$') { $Raw = $Matches[1] }
         if ($Raw -match '[;"<>|*?\x00-\x1f]' -or $Raw -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])') {
             throw "invalid -Prefix '$Raw' (expected an absolute folder such as C:\Tools\bin)"
         }
@@ -71,32 +106,26 @@ param(
         $full
     }
 
-    # Streams 64 KiB windows (with 64-byte overlap) to check MZ + ZenLog marker without allocating 100 MiB.
+    # Fast Latin-1 ReadAllBytes check for MZ header + ZenLog marker (bounded <= 64 MiB).
     function Test-Zlog([string]$Path) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
         $info = Get-Item -LiteralPath $Path -Force
         if ($info.Length -lt 64 -or $info.Length -gt 67108864) { return $false }
-        $needle = 'cache/zlog/v1 append checkpoints'
-        $enc = [Text.Encoding]::GetEncoding(28591)
-        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
-        try {
-            $buf = New-Object byte[] 65536
-            $carry = ''
-            $first = $true
-            while (($n = $fs.Read($buf, 0, $buf.Length)) -gt 0) {
-                if ($first) {
-                    if ($n -lt 2 -or $buf[0] -ne 0x4D -or $buf[1] -ne 0x5A) { return $false }
-                    $first = $false
-                }
-                $chunk = $carry + $enc.GetString($buf, 0, $n)
-                if ($chunk.IndexOf($needle, [StringComparison]::Ordinal) -ge 0) { return $true }
-                $carry = if ($chunk.Length -gt 64) { $chunk.Substring($chunk.Length - 64) } else { $chunk }
-            }
-            return $false
-        } finally {
-            $fs.Dispose()
+        $raw = try {
+            [IO.File]::ReadAllBytes($Path)
+        } catch {
+            $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+            $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            try {
+                $b = New-Object byte[] ([int]$info.Length)
+                $off = 0
+                while ($off -lt $b.Length -and ($n = $fs.Read($b, $off, $b.Length - $off)) -gt 0) { $off += $n }
+                $b
+            } finally { $fs.Dispose() }
         }
+        if ($raw.Length -lt 64 -or $raw[0] -ne 0x4D -or $raw[1] -ne 0x5A) { return $false }
+        $text = [Text.Encoding]::GetEncoding(28591).GetString($raw)
+        $text.IndexOf('cache/zlog/v1 append checkpoints', [StringComparison]::Ordinal) -ge 0
     }
 
     function Get-PathKey([string]$Folder) {
@@ -108,21 +137,28 @@ param(
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', (-not $DryRun))
         if (-not $key) { return }
         try {
-            $entries = @(([string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')).Split(';') | Where-Object { $_ })
+            $rawReg = "$($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
+            $entries = @($rawReg.Split(';') | Where-Object { $_ })
             $mine = Get-PathKey $Prefix
             $others = @($entries | Where-Object { (Get-PathKey $_) -ne $mine })
             $present = $others.Count -ne $entries.Count
-            if ($present -eq $Add) { return }
-            if ($Add) { Write-Step "add $Prefix to your user PATH"; $new = @($Prefix) + $others }
-            else { Write-Step "remove $Prefix from your user PATH"; $new = $others }
-            if ($DryRun) { return }
-            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
-            if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
-            $key.SetValue('Path', ($new -join ';'), $kind)
+            if ($present -ne $Add) {
+                if ($Add) { Write-Step "add $Prefix to your user PATH"; $new = @($Prefix) + $others }
+                else { Write-Step "remove $Prefix from your user PATH"; $new = $others }
+                if (-not $DryRun) {
+                    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                    if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
+                    $key.SetValue('Path', ($new -join ';'), $kind)
+                }
+            }
+            if (-not $DryRun) {
+                $curParts = @("$($env:Path)".Split(';') | Where-Object { $_ })
+                $curOthers = @($curParts | Where-Object { (Get-PathKey $_) -ne $mine })
+                $env:Path = if ($Add) { (@($Prefix) + $curOthers) -join ';' } else { $curOthers -join ';' }
+            }
         } finally {
             $key.Dispose()
         }
-        [Environment]::SetEnvironmentVariable('ZLOG_INSTALL_NOTIFY', $null, 'User')
     }
 
     function Get-File([string]$Url, [string]$OutFile) {
@@ -156,12 +192,23 @@ param(
     }
 
     function Get-Sha256Hex([string]$FilePath) {
+        $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
         $sha = [Security.Cryptography.SHA256]::Create()
-        $fs = New-Object IO.FileStream($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {
-            [BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant()
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                try {
+                    $fs = New-Object IO.FileStream($FilePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+                    try {
+                        return [BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant()
+                    } finally {
+                        $fs.Dispose()
+                    }
+                } catch {
+                    if ($attempt -eq 5) { throw }
+                    Start-Sleep -Milliseconds (120 * $attempt)
+                }
+            }
         } finally {
-            $fs.Dispose()
             $sha.Dispose()
         }
     }
@@ -175,7 +222,7 @@ param(
         $null = [IO.Directory]::CreateDirectory($Scratch)
         $sums = Join-Path $Scratch 'SHA256SUMS'
         Get-File "$url/SHA256SUMS" $sums
-        $pattern = '^([0-9A-Fa-f]{64}) [ *](zenlog-[0-9A-Za-z.+-]+-' + [regex]::Escape($Target) + '\.zip)$'
+        $pattern = '^\s*([0-9A-Fa-f]{64})\s+\*?(zenlog-\S+-' + [regex]::Escape($Target) + '\.zip)\s*$'
         $found = @([IO.File]::ReadAllLines($sums) | Where-Object { $_ -match $pattern })
         if ($found.Count -ne 1) { throw "the release has no single archive for $Target" }
         $null = $found[0] -match $pattern
@@ -187,6 +234,8 @@ param(
         if ($got -ne $want) { throw "SHA-256 mismatch for ${name}: expected $want, got $got" }
         Write-Host "  -> SHA-256 of $name verified"
 
+        $out = Join-Path $Scratch 'out'
+        $outRoot = [IO.Path]::GetFullPath($out).TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
@@ -194,11 +243,14 @@ param(
                 if ($entry.FullName -match '^[\\/ ]|:|(^|[\\/])\s*\.\.\s*([\\/]|$)') {
                     throw "refusing to extract ${name}, which has the unsafe path '$($entry.FullName)'"
                 }
+                $entryFull = [IO.Path]::GetFullPath((Join-Path $outRoot $entry.FullName))
+                if (-not $entryFull.StartsWith($outRoot, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "refusing to extract ${name}, which escapes destination ('$($entry.FullName)')"
+                }
             }
         } finally {
             $archive.Dispose()
         }
-        $out = Join-Path $Scratch 'out'
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out)
         Join-Path (Join-Path $out ([IO.Path]::GetFileNameWithoutExtension($name))) 'zlog.exe'
     }
@@ -207,7 +259,7 @@ param(
     function Install-Binary([string]$Source, [string]$Dest) {
         $id = [guid]::NewGuid().ToString('N')
         $new = Join-Path $Prefix ".zlog-new-$id"
-        $old = Join-Path $Prefix ".zlog.exe.old.$PID"
+        $old = Join-Path $Prefix ".zlog.exe.old.$id"
         [IO.File]::Copy($Source, $new)
         try {
             if (Get-Command Unblock-File -ErrorAction SilentlyContinue) {
@@ -222,11 +274,14 @@ param(
             catch { if ($had) { [IO.File]::Move($old, $Dest) }; throw }
         } finally {
             Remove-Item -LiteralPath $new, $old -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
+                Where-Object { -not $_.PSIsContainer -and ($_.Name -like 'zlog.retire.*' -or $_.Name -like '.zlog.exe.old.*' -or $_.Name -like '.zlog.retire.*' -or $_.Name -like 'zlog.exe.old.*') } |
+                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
         }
     }
 
     if ([Environment]::OSVersion.Platform -ne 'Win32NT') { throw 'this installer is for Windows; use install.sh elsewhere' }
-    if (-not [Environment]::Is64BitOperatingSystem) { throw 'zlog needs 64-bit Windows' }
+    $Target = Get-NativeWindowsTarget
     if (-not $env:USERPROFILE -or -not [IO.Path]::IsPathRooted($env:USERPROFILE)) { throw 'USERPROFILE is not set to a folder' }
     $Version = $Version -replace '^v(?=\d)', ''
     if ($Version -and $Version -ne 'latest' -and $Version -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') {
@@ -248,21 +303,28 @@ param(
             $oldNoAuto = $env:ZLOG_NO_AUTO_UPDATE
             try {
                 $env:ZLOG_NO_AUTO_UPDATE = '1'
-                & $dest --unwire-agents | Out-Host
+                try {
+                    & $dest --unwire-agents | Out-Host
+                } catch {
+                    Write-Warning "could not remove agent skill files: $($_.Exception.Message)"
+                }
             } finally {
                 $env:ZLOG_NO_AUTO_UPDATE = $oldNoAuto
             }
-            $retired = Join-Path $Prefix ".zlog.exe.old.$PID"
-            Remove-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue
+            $uid = [guid]::NewGuid().ToString('N')
+            $retired = Join-Path $Prefix ".zlog.exe.old.$uid"
             try {
+                Remove-Item -LiteralPath $dest -Force -ErrorAction Stop
+            } catch {
                 [IO.File]::Move($dest, $retired)
                 Remove-Item -LiteralPath $retired -Force -ErrorAction SilentlyContinue
-            } catch {
-                Remove-Item -LiteralPath $dest -Force
             }
+            Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
+                Where-Object { -not $_.PSIsContainer -and ($_.Name -like 'zlog.retire.*' -or $_.Name -like '.zlog.exe.old.*' -or $_.Name -like '.zlog.retire.*' -or $_.Name -like 'zlog.exe.old.*') } |
+                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
         }
         $left = @(Get-ChildItem -LiteralPath $Prefix -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -ne 'zlog.exe' -and $_.Name -notlike '.zlog.exe.old.*' })
+            Where-Object { $_.Name -ne 'zlog.exe' -and $_.Name -notlike '.zlog.exe.old.*' -and $_.Name -notlike 'zlog.retire.*' -and $_.Name -notlike '.zlog.retire.*' -and $_.Name -notlike 'zlog.exe.old.*' })
         if ($left.Count -eq 0) { Edit-UserPath $false }
         Write-Host 'Done. The checkpoint cache in %LOCALAPPDATA%\zlog is safe to delete.'
         return

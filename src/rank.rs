@@ -33,6 +33,8 @@ pub struct FlightDigest {
     pub nul_bytes: u64,
     pub invalid_utf8: u64,
     pub truncated_stream: bool,
+    pub skipped_files: u64,
+    pub unreadable_files: u64,
     pub first_failure: Option<FirstFailureRecord>,
     pub cliffs: Vec<TimelineCliff>,
     pub ranked: Vec<RankedTemplate>,
@@ -91,10 +93,13 @@ pub fn build_flight_digest(
     FlightDigest {
         source_label,
         bytes_scanned,
-        total_physical_lines: state.raw_lf_count.max(state.total_lines_in_events),
+        total_physical_lines: state.physical_lines(),
         total_events: state.total_events,
         unique_templates: state.clusters.len(),
-        approx_unique_messages: state.unique_raw_hll.estimate(),
+        approx_unique_messages: state
+            .unique_raw_hll
+            .estimate_capped(state.total_events)
+            .max((state.clusters.len() as u64).min(state.total_events)),
         level_counts: state.level_counts,
         min_ts_ms,
         max_ts_ms,
@@ -105,6 +110,8 @@ pub fn build_flight_digest(
         nul_bytes: state.hazards.nul_count,
         invalid_utf8: state.hazards.invalid_utf8_count,
         truncated_stream: state.truncated_stream,
+        skipped_files: state.skipped_files,
+        unreadable_files: state.unreadable_files,
         first_failure: state.first_failure.clone(),
         cliffs,
         ranked,
@@ -145,8 +152,8 @@ fn score_cluster(
         role = if cl.severity == Severity::Warn { "retry_storm" } else { "heartbeat" };
     }
     if let Some(ts) = cl.first_ts_ms {
-        score += if first_fail_ts.is_some_and(|ff| (ts - ff).abs() <= 10_000) { 1_500 } else { 0 };
-        score += if cliffs.iter().any(|c| (ts - c.at_ts_ms).abs() <= 15_000) { 1_000 } else { 0 };
+        score += if first_fail_ts.is_some_and(|ff| ts.abs_diff(ff) <= 10_000) { 1_500 } else { 0 };
+        score += if cliffs.iter().any(|c| ts.abs_diff(c.at_ts_ms) <= 15_000) { 1_000 } else { 0 };
     }
     (score, role)
 }

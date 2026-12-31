@@ -1,19 +1,19 @@
-//! Fast non-cryptographic mixing (`mix64`, `fast_hash64`), 8-lane superscalar NH-SipHash,
+//! Fast non-cryptographic mixing (`mix64`, `rapid_hash64`), 8-lane superscalar NH-SipHash,
 //! SipHash-2-4 MACs, pure-Rust FIPS 180-4 SHA-256, and per-user `0600` key management (`zlog.key`).
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{self, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::sys::{
     atomic_replace_file, create_private_dir_all, fill_os_random, le_u64, open_private_rw,
-    open_private_temp,
+    open_private_temp, try_lock_bounded, verify_private_file_mode,
 };
 
 #[inline(always)]
@@ -100,40 +100,6 @@ fn tail_u64(rem: &[u8]) -> u64 {
     let mut tail = [0u8; 8];
     tail[..rem.len()].copy_from_slice(rem);
     u64::from_le_bytes(tail)
-}
-
-#[inline]
-pub fn fast_hash64(bytes: &[u8]) -> u64 {
-    if bytes.len() < 64 {
-        let mut s = LANE_K ^ (bytes.len() as u64);
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for ch in chunks {
-            s = fold_mul128(s ^ u64::from_le_bytes(*ch), 0xbf58_476d_1ce4_e5b9);
-        }
-        if !rem.is_empty() {
-            s = fold_mul128(s ^ tail_u64(rem), 0x94d0_49bb_1331_11eb);
-        }
-        return mix64(s);
-    }
-    let mut lanes = [1, 2, 3, 4, 5, 6, 7, 8].map(|i: u64| mix64(LANE_K.wrapping_mul(i)));
-    let step = |l: u64, w: u64| {
-        let x = (l ^ w).wrapping_mul(LANE_K);
-        x ^ (x >> 32)
-    };
-    let (blocks, rest) = bytes.as_chunks::<64>();
-    for b in blocks {
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            *lane = step(*lane, le_u64(b, i * 8));
-        }
-    }
-    let (chunks, rem) = rest.as_chunks::<8>();
-    for (i, ch) in chunks.iter().enumerate() {
-        lanes[i & 7] = step(lanes[i & 7], u64::from_le_bytes(*ch));
-    }
-    if !rem.is_empty() {
-        lanes[chunks.len() & 7] = step(lanes[chunks.len() & 7], tail_u64(rem));
-    }
-    lanes.iter().fold(LANE_K ^ (bytes.len() as u64), |h, &l| mix64(h ^ l))
 }
 
 #[inline(always)]
@@ -330,12 +296,6 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
     if crate::sys::is_elevated_setid() {
         return None;
     }
-    enum State {
-        Valid([u8; 32]),
-        Missing,
-        Invalid,
-        Transient,
-    }
     if let Ok(g) = SECRET_CACHE.lock()
         && let Some((ref d, k)) = *g
         && d == dir
@@ -343,90 +303,59 @@ pub fn cache_secret_for_dir(dir: &Path) -> Option<[u8; 32]> {
         return Some(k);
     }
     let key_path = dir.join("zlog.key");
-    let read_existing = |kp: &Path| -> State {
+    // Ok(key) = valid; Err(true) = missing/corrupt (regenerate); Err(false) = transient error
+    let read_existing = |kp: &Path| -> Result<[u8; 32], bool> {
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let mut f = match opts.open(kp) {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return State::Missing,
-            #[cfg(unix)]
-            Err(e) if is_nofollow_symlink_err(&e) => return State::Invalid,
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => return State::Invalid,
-            Err(_) => return State::Transient,
-        };
-        #[cfg(unix)]
-        {
-            let Ok(m) = f.metadata() else { return State::Transient };
-            if !m.is_file()
-                || m.len() != 32
-                || m.uid() != crate::sys::euid()
-                || m.nlink() != 1
-                || (m.permissions().mode() & 0o077) != 0
-            {
-                return State::Invalid;
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => {
+                return Err(true);
             }
-        }
-        #[cfg(not(unix))]
-        if !f
-            .metadata()
-            .is_ok_and(|m| m.is_file() && !crate::sys::is_symlink_or_junction(&m) && m.len() == 32)
-        {
-            return State::Invalid;
+            #[cfg(unix)]
+            Err(e) if is_nofollow_symlink_err(&e) => return Err(true),
+            Err(_) => return Err(false),
+        };
+        if verify_private_file_mode(&f, false).is_none_or(|m| m.len() != 32) {
+            return Err(true);
         }
         let mut k = [0u8; 32];
         match f.read_exact(&mut k) {
-            Ok(()) if k != [0u8; 32] => State::Valid(k),
-            Ok(()) => State::Invalid,
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => State::Invalid,
-            Err(_) => State::Transient,
+            Ok(()) if k != [0u8; 32] => Ok(k),
+            Ok(()) => Err(true),
+            Err(e) => Err(e.kind() == ErrorKind::UnexpectedEof),
         }
     };
-    let valid_opt = |s| if let State::Valid(v) = s { Some(v) } else { None };
     let k = match read_existing(&key_path) {
-        State::Valid(existing) => existing,
-        State::Transient => return None,
-        State::Missing | State::Invalid => {
+        Ok(existing) => existing,
+        Err(false) => return None,
+        Err(true) => {
             create_private_dir_all(dir).ok()?;
-            let lock_file = open_private_rw(&dir.join("zlog.key.lock"), false).ok()?;
-            let dl = Instant::now() + Duration::from_secs(2);
-            loop {
-                match lock_file.try_lock() {
-                    Ok(()) => break,
-                    Err(fs::TryLockError::WouldBlock) => {
-                        if Instant::now() >= dl {
-                            return valid_opt(read_existing(&key_path));
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(fs::TryLockError::Error(_)) => break,
-                }
+            let lf = open_private_rw(&dir.join("zlog.key.lock"), false).ok()?;
+            if !try_lock_bounded(&lf, true, Duration::from_secs(2)) {
+                return read_existing(&key_path).ok();
             }
-            let rechecked = match read_existing(&key_path) {
-                State::Valid(v) => Some(v),
-                State::Transient => return None,
-                State::Missing | State::Invalid => {
+            let got = match read_existing(&key_path) {
+                Ok(v) => Some(v),
+                Err(false) => None,
+                Err(true) => (|| {
                     let mut fresh = [0u8; 32];
                     if !fill_os_random(&mut fresh) {
                         return None;
                     }
                     let (mut f, tmp) = open_private_temp(&key_path, "key").ok()?;
-                    if f.write_all(&fresh).is_err() || f.sync_data().is_err() {
-                        drop(f);
-                        let _ = fs::remove_file(&tmp);
-                        return None;
-                    }
+                    let ok = f.write_all(&fresh).and_then(|()| f.sync_data()).is_ok();
                     drop(f);
-                    if atomic_replace_file(&tmp, &key_path).is_err() {
+                    if !ok || atomic_replace_file(&tmp, &key_path).is_err() {
                         let _ = fs::remove_file(&tmp);
                     }
-                    valid_opt(read_existing(&key_path))
-                }
+                    read_existing(&key_path).ok()
+                })(),
             };
-            drop(lock_file);
-            rechecked?
+            drop(lf);
+            got?
         }
     };
     if let Ok(mut g) = SECRET_CACHE.lock() {

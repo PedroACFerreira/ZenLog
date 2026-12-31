@@ -1613,7 +1613,7 @@ fn round1_folder_cap_rotated_names_chronological_failure_osstring_and_telemetry(
     assert_eq!(many_out.state.total_events, 2_048);
     assert_eq!(many_out.state.skipped_files, 5);
 
-    // Non-UTF-8 Unix OsString CLI + filename scan
+    // Non-UTF-8 Unix OsString CLI + filename scan (APFS rejects non-UTF-8 directory entries)
     #[cfg(unix)]
     {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
@@ -1621,7 +1621,6 @@ fn round1_folder_cap_rotated_names_chronological_failure_osstring_and_telemetry(
         raw_name.push(0xff);
         raw_name.extend_from_slice(b".log");
         let bad_path = scratch.path().join(OsString::from_vec(raw_name));
-        fs::write(&bad_path, b"2026-12-30T10:00:00Z ERROR nonutf8 file ok\n").unwrap();
         let parsed_cli = zenlog::cli::parse_args_os([bad_path.as_os_str().to_os_string()]).unwrap();
         match parsed_cli.cmd {
             zenlog::cli::CommandKind::Digest { targets } => {
@@ -1629,8 +1628,14 @@ fn round1_folder_cap_rotated_names_chronological_failure_osstring_and_telemetry(
             }
             other => panic!("unexpected cmd: {other:?}"),
         }
-        let nu_out = scan_target_path(&bad_path, &ScanFilter::default()).unwrap();
-        assert_eq!(nu_out.state.level_counts[Severity::Error as usize], 1);
+        match fs::write(&bad_path, b"2026-12-30T10:00:00Z ERROR nonutf8 file ok\n") {
+            Ok(()) => {
+                let nu_out = scan_target_path(&bad_path, &ScanFilter::default()).unwrap();
+                assert_eq!(nu_out.state.level_counts[Severity::Error as usize], 1);
+            }
+            Err(_) if cfg!(target_os = "macos") => {}
+            Err(e) => panic!("unexpected non-UTF-8 write error: {e}"),
+        }
     }
 
     // Telemetry `.1` folding + invalid UTF-8 line + incomplete trailing line resilience + JSON schema_version
